@@ -86,6 +86,11 @@ After the environment runs, prompt the user only if they want these features:
      fresh on every request — no restart. (Or point elsewhere with `YT_COOKIES_FILE=<path>`.)
    - If a Bilibili extract still 412s, the cookie expired — have them re-export, and you replace it.
    - Never print, log, or commit it (holds their login session); `cookies.txt` is git-ignored.
+3. **AI Coach multimodal pronunciation scoring (shadowing mode, optional)** — OpenAI-compatible
+   audio-capable LLM endpoint in `.env/llm_config.json`.
+   - Format: `{"base_url": "http://127.0.0.1:8080/v1", "api_key": "<YOUR_API_KEY>", "model": "gpt-4o-audio-preview", "timeout": 60}`.
+   - Read fresh on every request (or updated via `POST /api/config/llm`), zero extra pip deps.
+   - Confirm: `GET /api/health` returns `"llm": true`. Never print, log, or commit `.env/llm_config.json`.
 
 Full step-by-step for both is in [docs/SETUP.md](docs/SETUP.md).
 
@@ -121,7 +126,7 @@ under `docs/rfcs/` and committed alongside the code changes:
 
 ## Notes for the agent
 
-- Never commit `azure_key.txt`, `cookies.txt`, `*.key`, `.env`, or the `media/` folder — they are
+- Never commit `azure_key.txt`, `llm_config.json`, `cookies.txt`, `*.key`, `.env`, or the `media/` folder — they are
   git-ignored and may contain secrets or large files. A pre-commit hook blocks obvious key leaks.
 - The repo ships no credentials. Do not invent or hardcode any.
 - If running in a sandbox without a browser/microphone, you can still install deps and start the

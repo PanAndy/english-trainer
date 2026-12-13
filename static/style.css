@@ -174,6 +174,32 @@ input[type=range]{ accent-color:var(--blue); width:116px; }
 .ph.good{ color:var(--green); background:var(--green-soft); }
 .ph.mid{ color:var(--warn); background:#fbf0dc; }
 .ph.low{ color:var(--bad); background:var(--bad-soft); }
+.ph-tip{ font-size:13px; color:var(--ink); line-height:1.65; }
+
+/* 录音回放 / 原声 A/B 对比 / 进步标签 / AI 教练点评卡 */
+.replay-bar{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:12px; }
+.replay-btn{ padding:6px 13px; font-size:12px; font-weight:600; border-radius:9px;
+  background:#fff; color:var(--ink); border:1px solid var(--line); }
+.replay-btn:hover{ border-color:var(--blue); color:var(--blue); background:var(--blue-soft); }
+.replay-btn.on{ background:var(--blue); color:#fff; border-color:var(--blue); }
+.score-head{ display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+.mbadge{ font-size:11px; font-weight:600; color:var(--blue); background:var(--blue-soft);
+  border-radius:6px; padding:2px 8px; }
+.mbadge.dur{ color:var(--muted); background:var(--soft); font-variant-numeric:tabular-nums; }
+.attempt-chip{ font-size:12px; font-weight:600; border-radius:7px; padding:2px 9px; }
+.attempt-chip.up{ color:var(--green); background:var(--green-soft); }
+.attempt-chip.flat{ color:var(--muted); background:var(--soft); }
+.attempt-chip.down{ color:var(--warn); background:#fbf0dc; }
+.coach-box{ margin-top:14px; background:linear-gradient(180deg,#f5f9ff 0%,#eef5ff 100%);
+  border:1px solid #d7e6fc; border-radius:14px; padding:14px 16px; }
+.coach-head{ display:flex; align-items:center; gap:7px; font-size:13px; font-weight:700; color:var(--blue); margin-bottom:6px; }
+.coach-sum{ font-size:14px; font-weight:600; color:var(--ink); line-height:1.6; }
+.coach-list{ margin:8px 0 0; padding-left:18px; font-size:13px; color:#2b3646; line-height:1.7; }
+.coach-list li + li{ margin-top:4px; }
+.coach-link{ margin-top:10px; padding:8px 11px; border-radius:9px; background:#fff;
+  border:1px solid #dde9fb; font-size:13px; color:var(--ink); line-height:1.65;
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+.coach-link .clab{ font-family:inherit; font-size:11px; font-weight:600; color:var(--muted); margin-right:6px; }
 .foot{ color:var(--muted); font-size:12px; text-align:center; padding:16px 0 12px; }
 .foot kbd{ font-family:inherit; font-size:11px; font-weight:600; background:#fff; border:1px solid var(--line);
   border-radius:5px; padding:1px 6px; margin:0 2px; color:var(--ink); }

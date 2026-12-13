@@ -1,6 +1,6 @@
 # Plan 0001: 跟读模式接入「AI 教练」多模态音频评分引擎（支持视频原声双音轨对比）
 
-- **状态**: 设计定稿（待实施）
+- **状态**: 已实施（详见 `docs/rfcs/0003-llm-audio-coach-assessment.md`）
 - **日期**: 2026-12-13
 - **拟涉及范围**: `app.py`、`index.html`、`static/style.css`、`static/app.js`、`AGENTS.md`、`docs/SETUP.md`（实施完成后归档至 `docs/rfcs/0003-llm-audio-coach-assessment.md`）
 

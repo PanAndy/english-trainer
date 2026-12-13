@@ -17,7 +17,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.error
+import urllib.request
 import uuid
+import wave
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
@@ -528,6 +531,49 @@ def _load_azure_from_file():
 _load_azure_from_file()
 
 
+def _wav_duration_sec(wav_path: str) -> Optional[float]:
+    try:
+        with wave.open(wav_path, "rb") as wf:
+            rate = wf.getframerate() or 16000
+            return round(wf.getnframes() / float(rate), 2)
+    except Exception:
+        return None
+
+
+def _slice_ref_wav16k(audio_url: Optional[str], ref_start: Optional[float], ref_end: Optional[float]) -> Optional[str]:
+    """从本地 media/ 安全裁切原句片段并转成 16k 单声道 WAV，用于双音轨对比评测。失败返回 None 静默降级。"""
+    if not audio_url or not audio_url.startswith("/media/"):
+        return None
+    if ref_start is None or ref_end is None or ref_end <= ref_start or ref_start < 0:
+        return None
+    rel = audio_url[len("/media/"):].lstrip("/")
+    if not rel or "/" in rel or "\\" in rel:
+        return None
+    media_root = MEDIA.resolve()
+    try:
+        src = (MEDIA / rel).resolve()
+    except OSError:
+        return None
+    if src.parent != media_root or not src.is_file():
+        return None
+    dur = min(30.0, max(0.3, float(ref_end - ref_start) + 0.25))
+    fout = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+    fout.close()
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", f"{float(ref_start):.3f}", "-t", f"{dur:.3f}",
+             "-i", str(src), "-ar", "16000", "-ac", "1", "-f", "wav", fout.name],
+            check=True, capture_output=True,
+        )
+        return fout.name
+    except Exception:
+        try:
+            os.unlink(fout.name)
+        except OSError:
+            pass
+        return None
+
+
 def _to_wav16k(raw: bytes, suffix: str) -> str:
     """把上传的音频(webm/ogg/wav…)用 ffmpeg 转成 Azure 要的 16k 单声道 16bit PCM wav，返回临时文件路径。"""
     fin = tempfile.NamedTemporaryFile(suffix=suffix or ".bin", delete=False)
@@ -611,7 +657,12 @@ async def api_assess(audio: UploadFile = File(...),
     wav = None
     try:
         wav = await run_in_threadpool(_to_wav16k, raw, suffix)
-        return await run_in_threadpool(_assess, wav, reference_text, language)
+        user_sec = _wav_duration_sec(wav)
+        res = await run_in_threadpool(_assess, wav, reference_text, language)
+        if isinstance(res, dict) and res.get("ok"):
+            res["engine"] = "azure"
+            res["durations"] = {"ref_sec": None, "user_sec": user_sec}
+        return res
     except subprocess.CalledProcessError as ex:
         return JSONResponse(status_code=400, content={
             "ok": False, "error": "transcode", "message": "音频转码失败：" + (ex.stderr or b"").decode("utf-8", "ignore")[-300:]})
@@ -621,6 +672,437 @@ async def api_assess(audio: UploadFile = File(...),
         if wav:
             try: os.unlink(wav)
             except OSError: pass
+
+
+# ---------- AI 教练：OpenAI 兼容多模态音频评测（支持视频原声双音轨对比）----------
+LLM_CONFIG_FILE = ENV_DIR / "llm_config.json"
+
+
+def _get_llm_config() -> dict:
+    """每次调用动态读取 .env/llm_config.json（改文件无需重启）；环境变量优先覆盖。"""
+    file_cfg = {}
+    if LLM_CONFIG_FILE.is_file():
+        try:
+            loaded = json.loads(LLM_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                file_cfg = loaded
+        except Exception:
+            file_cfg = {}
+    env_url = (os.environ.get("LLM_BASE_URL") or "").strip()
+    env_key = (os.environ.get("LLM_API_KEY") or "").strip()
+    env_model = (os.environ.get("LLM_MODEL") or "").strip()
+    env_timeout = (os.environ.get("LLM_TIMEOUT") or "").strip()
+
+    base_url = (env_url or str(file_cfg.get("base_url") or "")).strip().rstrip("/")
+    api_key = (env_key or str(file_cfg.get("api_key") or "")).strip()
+    model = (env_model or str(file_cfg.get("model") or "")).strip()
+    try:
+        timeout = float(env_timeout or file_cfg.get("timeout") or 60)
+        timeout = max(10.0, min(180.0, timeout))
+    except (TypeError, ValueError):
+        timeout = 60.0
+
+    return {
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+        "timeout": timeout,
+        "configured": bool(base_url and model),
+        "locked": bool(env_url or env_key or env_model),
+    }
+
+
+@app.get("/api/config/llm")
+async def get_llm_config():
+    cfg = _get_llm_config()
+    return {
+        "configured": cfg["configured"],
+        "base_url": cfg["base_url"],
+        "model": cfg["model"],
+        "timeout": cfg["timeout"],
+        "locked": cfg["locked"],
+    }
+
+
+@app.post("/api/config/llm")
+async def set_llm_config(request: Request):
+    cfg = _get_llm_config()
+    if cfg["locked"]:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "message": "已通过环境变量 LLM_* 配置，配置文件不覆盖它。"})
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    base_url = (data.get("base_url") or "").strip().rstrip("/")
+    api_key = (data.get("api_key") or "").strip()
+    model = (data.get("model") or "").strip()
+    timeout = data.get("timeout", 60)
+    if not base_url or not model:
+        return JSONResponse(status_code=400, content={"ok": False, "message": "base_url 和 model 不能为空。"})
+    payload = {"base_url": base_url, "api_key": api_key, "model": model, "timeout": timeout}
+    try:
+        LLM_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        LLM_CONFIG_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError as ex:
+        return JSONResponse(status_code=500, content={"ok": False, "message": "写入 .env/llm_config.json 失败：" + str(ex)})
+    return {"ok": True, "configured": True, "base_url": base_url, "model": model}
+
+
+def _extract_json_object(raw_text: str) -> Optional[dict]:
+    """从模型文本中提取首个合法 JSON 对象（兼容 ```json ... ``` 围栏与前后杂字）。"""
+    s = (raw_text or "").strip()
+    if not s:
+        return None
+    fence = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", s, re.IGNORECASE)
+    if fence:
+        try:
+            obj = json.loads(fence.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    start = s.find("{")
+    end = s.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            obj = json.loads(s[start:end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+def _clamp_score(v) -> Optional[float]:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        fv = float(v)
+        if math.isnan(fv) or math.isinf(fv):
+            return None
+        return round(max(0.0, min(100.0, fv)), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_error_type(val) -> Optional[str]:
+    low = str(val or "").strip().lower()
+    if not low or low in ("none", "ok", "correct", "null"):
+        return None
+    if "omit" in low or "miss" in low or "skip" in low:
+        return "Omission"
+    if "insert" in low or "extra" in low or "add" in low:
+        return "Insertion"
+    return "Mispronunciation"
+
+
+def _normalize_llm_assessment(parsed: dict, reference_text: str, compared_with_ref: bool,
+                              ref_sec: Optional[float], user_sec: Optional[float]) -> dict:
+    raw_scores = parsed.get("scores") if isinstance(parsed.get("scores"), dict) else {}
+    acc = _clamp_score(raw_scores.get("accuracy"))
+    flu = _clamp_score(raw_scores.get("fluency"))
+    comp = _clamp_score(raw_scores.get("completeness"))
+    pros = _clamp_score(raw_scores.get("prosody"))
+    pron = _clamp_score(raw_scores.get("pronunciation"))
+    valid_dims = [x for x in (acc, flu, comp, pros) if x is not None]
+    if pron is None and valid_dims:
+        pron = round(sum(valid_dims) / len(valid_dims), 1)
+    if acc is None:
+        acc = pron
+
+    # 规整逐词列表：对齐参考原文词序列，防止前端错位
+    raw_words = parsed.get("words") if isinstance(parsed.get("words"), list) else []
+    norm_fn = lambda w: re.sub(r"[^a-z0-9']", "", (w or "").lower())
+    parsed_items = []
+    for item in raw_words:
+        if not isinstance(item, dict):
+            continue
+        wtxt = str(item.get("word") or "").strip()
+        if not wtxt:
+            continue
+        err = _normalize_error_type(item.get("error"))
+        wacc = _clamp_score(item.get("accuracy"))
+        tip = str(item.get("tip") or "").strip()
+        if err == "Omission" and wacc is None:
+            wacc = 0.0
+        parsed_items.append({
+            "word": wtxt, "norm": norm_fn(wtxt),
+            "accuracy": wacc, "error": err, "tip": tip,
+        })
+
+    ref_tokens = re.findall(r"[A-Za-z0-9']+", reference_text or "")
+    aligned_words = []
+    pi = 0
+    for rtok in ref_tokens:
+        rnorm = norm_fn(rtok)
+        # 吸收前面可能的多读 Insertion
+        while pi < len(parsed_items) and parsed_items[pi]["error"] == "Insertion":
+            ins = parsed_items[pi]
+            aligned_words.append({
+                "word": ins["word"], "accuracy": ins["accuracy"],
+                "error": "Insertion", "tip": ins["tip"], "phonemes": [],
+            })
+            pi += 1
+        hit = None
+        for look in range(pi, min(len(parsed_items), pi + 3)):
+            if parsed_items[look]["norm"] == rnorm:
+                hit = look
+                break
+        if hit is not None:
+            # 跳过之间未匹配的项（若标为 Insertion 则保留）
+            for k in range(pi, hit):
+                if parsed_items[k]["error"] == "Insertion":
+                    ins = parsed_items[k]
+                    aligned_words.append({
+                        "word": ins["word"], "accuracy": ins["accuracy"],
+                        "error": "Insertion", "tip": ins["tip"], "phonemes": [],
+                    })
+            m = parsed_items[hit]
+            aligned_words.append({
+                "word": rtok,
+                "accuracy": m["accuracy"] if m["accuracy"] is not None else (0.0 if m["error"] == "Omission" else acc),
+                "error": m["error"],
+                "tip": m["tip"],
+                "phonemes": [],
+            })
+            pi = hit + 1
+        else:
+            aligned_words.append({
+                "word": rtok, "accuracy": acc, "error": None, "tip": "", "phonemes": [],
+            })
+    while pi < len(parsed_items):
+        if parsed_items[pi]["error"] == "Insertion":
+            ins = parsed_items[pi]
+            aligned_words.append({
+                "word": ins["word"], "accuracy": ins["accuracy"],
+                "error": "Insertion", "tip": ins["tip"], "phonemes": [],
+            })
+        pi += 1
+
+    raw_coach = parsed.get("coach") if isinstance(parsed.get("coach"), dict) else {}
+    summary = str(raw_coach.get("summary") or "").strip()
+    raw_issues = raw_coach.get("issues") if isinstance(raw_coach.get("issues"), list) else []
+    issues = [str(x).strip() for x in raw_issues if str(x or "").strip()][:4]
+    linking_guide = str(raw_coach.get("linking_guide") or "").strip()
+
+    return {
+        "ok": True,
+        "engine": "llm",
+        "compared_with_ref": compared_with_ref,
+        "durations": {"ref_sec": ref_sec, "user_sec": user_sec},
+        "recognized": str(parsed.get("recognized") or "").strip(),
+        "scores": {
+            "pronunciation": pron,
+            "accuracy": acc,
+            "fluency": flu,
+            "completeness": comp,
+            "prosody": pros,
+        },
+        "words": aligned_words,
+        "coach": {
+            "summary": summary,
+            "issues": issues,
+            "linking_guide": linking_guide,
+        },
+    }
+
+
+def _assess_llm(user_wav: str, reference_text: str, accent: str, ref_wav: Optional[str] = None) -> dict:
+    """将用户录音（+ 可选视频原声参考片段）发送到 OpenAI 兼容多模态端点，返回结构化评分与中文教练点评。"""
+    cfg = _get_llm_config()
+    if not cfg["configured"]:
+        return {"ok": False, "error": "not_configured",
+                "message": "未配置 AI 教练模型。请在 .env/llm_config.json 中配置 base_url、api_key、model。"}
+
+    user_sec = _wav_duration_sec(user_wav)
+    ref_sec = _wav_duration_sec(ref_wav) if ref_wav else None
+    compared_with_ref = bool(ref_wav)
+
+    user_b64 = base64.b64encode(Path(user_wav).read_bytes()).decode("ascii")
+    ref_b64 = base64.b64encode(Path(ref_wav).read_bytes()).decode("ascii") if ref_wav else None
+
+    system_prompt = (
+        "You are a strict, perceptive English pronunciation & shadowing coach for Chinese learners.\n"
+        "You MUST evaluate directly from the actual audio waveform(s) you hear — NEVER copy reference_text blindly.\n"
+        "If no real audio is audible or you only see a placeholder like '[attachment audio/wav]', "
+        "return ONLY: {\"audio_received\": false, \"recognized\": \"\"}.\n"
+        "If the learner's recording is silent or unintelligible noise, return ONLY: "
+        "{\"audio_received\": true, \"recognized\": \"\"}.\n\n"
+        "Scoring rubric (strict, realistic — do NOT inflate scores):\n"
+        "- 90-100: Near-native clarity, accurate stress, natural linking & intonation.\n"
+        "- 75-89: Clear and intelligible, with minor accent, stress, ending-consonant, or flat-rhythm flaws.\n"
+        "- 60-74: Noticeable mispronunciations, skipped/swallowed words, or hesitant pauses.\n"
+        "- <60: Heavy omissions, major mispronunciations, or mostly unintelligible.\n\n"
+        "Output ONLY a single valid JSON object (no markdown fences, no extra prose) with this exact schema:\n"
+        "{\n"
+        "  \"audio_received\": true,\n"
+        "  \"recognized\": \"exact verbatim transcription of what the learner ACTUALLY spoke (include stumbles/wrong words, omit skipped words)\",\n"
+        "  \"scores\": {\n"
+        "    \"pronunciation\": 0-100,\n"
+        "    \"accuracy\": 0-100,\n"
+        "    \"fluency\": 0-100,\n"
+        "    \"completeness\": 0-100,\n"
+        "    \"prosody\": 0-100\n"
+        "  },\n"
+        "  \"words\": [\n"
+        "    {\"word\": \"each word from reference_text in order (plus any Insertion)\", \"accuracy\": 0-100, "
+        "\"error\": \"None\"|\"Mispronunciation\"|\"Omission\"|\"Insertion\", "
+        "\"tip\": \"简短中文纠音提示（仅对 accuracy<80 或有错的词填写，发音好的词留空字符串）\"}\n"
+        "  ],\n"
+        "  \"coach\": {\n"
+        "    \"summary\": \"一句简练中文总评（语速、清晰度、自然度）\",\n"
+        "    \"issues\": [\"最值得优先改的 2-3 条具体中文建议，每条 1-2 句，指出具体词的重音/口型/吞音/语调或连读差异\"],\n"
+        "    \"linking_guide\": \"对原句做轻量重音/连读/停顿标注（用大写标重读音节、‿标连读、/标自然停顿、↗↘标关键语调）\"\n"
+        "  }\n"
+        "}"
+    )
+
+    if compared_with_ref and ref_b64:
+        user_content = [
+            {
+                "type": "text",
+                "text": (
+                    f"Reference text: {reference_text}\n"
+                    f"Target accent: {accent}\n"
+                    f"Reference clip duration: {ref_sec}s; Learner recording duration: {user_sec}s.\n"
+                    "Audio 1 is the NATIVE REFERENCE clip from the video:"
+                ),
+            },
+            {"type": "input_audio", "input_audio": {"data": ref_b64, "format": "wav"}},
+            {
+                "type": "text",
+                "text": (
+                    "Audio 2 is the LEARNER'S SHADOWING recording. "
+                    "Listen carefully to BOTH Audio 1 and Audio 2. First transcribe what the learner actually spoke in Audio 2, "
+                    "then compare Audio 2 directly against Audio 1's intonation, stress, linking/reduction, and pacing. "
+                    "Return ONLY the strict JSON object:"
+                ),
+            },
+            {"type": "input_audio", "input_audio": {"data": user_b64, "format": "wav"}},
+        ]
+    else:
+        user_content = [
+            {
+                "type": "text",
+                "text": (
+                    f"Reference text: {reference_text}\n"
+                    f"Target accent: {accent}\n"
+                    f"Learner recording duration: {user_sec}s.\n"
+                    "Listen carefully to the learner's recording below, transcribe faithfully what they actually spoke, "
+                    "and evaluate pronunciation, stress, fluency, completeness, and prosody. Return ONLY the strict JSON object:"
+                ),
+            },
+            {"type": "input_audio", "input_audio": {"data": user_b64, "format": "wav"}},
+        ]
+
+    payload = {
+        "model": cfg["model"],
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+    }
+
+    headers = {"Content-Type": "application/json"}
+    if cfg["api_key"]:
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+
+    req = urllib.request.Request(
+        f"{cfg['base_url']}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=cfg["timeout"]) as resp:
+            raw_body = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as ex:
+        err_txt = ex.read().decode("utf-8", "replace")[:300]
+        return {"ok": False, "error": "llm_http",
+                "message": f"AI 教练服务返回 HTTP {ex.code}：{err_txt}"}
+    except urllib.error.URLError as ex:
+        return {"ok": False, "error": "llm_connection",
+                "message": f"连不上本地 AI 教练端点（{cfg['base_url']}）：{ex.reason}。请确认本地服务已启动，或切到 Azure / 基础引擎。"}
+    except TimeoutError:
+        return {"ok": False, "error": "llm_timeout",
+                "message": "AI 教练评分超时，请稍后重试或切回 Azure / 基础引擎。"}
+    except Exception as ex:
+        return {"ok": False, "error": "llm_error", "message": f"AI 教练调用失败：{ex}"}
+
+    try:
+        resp_json = json.loads(raw_body)
+        content = ""
+        if resp_json.get("choices"):
+            content = (resp_json["choices"][0].get("message", {}).get("content") or "").strip()
+    except Exception as ex:
+        return {"ok": False, "error": "llm_parse", "message": f"AI 教练响应格式异常：{ex}"}
+
+    low_content = content.lower()
+    if "[attachment audio/" in low_content or "cannot access the audio" in low_content or "can't access the audio" in low_content or "can’t access the audio" in low_content:
+        return {"ok": False, "error": "audio_unsupported",
+                "message": f"模型 {cfg['model']} 未收到真实音频数据（可能路由到了不支持音频的模型）。请确认 {cfg['model']} 支持原生音频输入（input_audio）。"}
+
+    parsed = _extract_json_object(content)
+    if not parsed:
+        return {"ok": False, "error": "llm_parse",
+                "message": "AI 教练未返回规范的 JSON 评分结果，请重试一次。"}
+
+    if parsed.get("audio_received") is False:
+        return {"ok": False, "error": "audio_unsupported",
+                "message": f"模型 {cfg['model']} 反馈未收到音频，请检查本地网关的音频透传与模型组成员配置。"}
+
+    if not str(parsed.get("recognized") or "").strip():
+        return {"ok": False, "error": "no_speech",
+                "message": "没听到清晰的语音，请靠近麦克风重读。"}
+
+    return _normalize_llm_assessment(parsed, reference_text, compared_with_ref, ref_sec, user_sec)
+
+
+@app.post("/api/assess-llm")
+async def api_assess_llm(audio: UploadFile = File(...),
+                         reference_text: str = Form(...),
+                         accent: str = Form("en-US"),
+                         audio_url: Optional[str] = Form(None),
+                         ref_start: Optional[float] = Form(None),
+                         ref_end: Optional[float] = Form(None)):
+    cfg = _get_llm_config()
+    if not cfg["configured"]:
+        return JSONResponse(status_code=503, content={
+            "ok": False, "error": "not_configured",
+            "message": "未配置 AI 教练模型。请在 .env/llm_config.json 中配置 base_url、api_key、model。"})
+    raw = await audio.read()
+    if not raw:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "empty", "message": "没收到音频。"})
+    suffix = os.path.splitext(audio.filename or "")[1] or ".webm"
+    language = accent if accent in ("en-US", "en-GB") else "en-US"
+    user_wav = None
+    ref_wav = None
+    try:
+        user_wav = await run_in_threadpool(_to_wav16k, raw, suffix)
+        if audio_url and ref_start is not None and ref_end is not None:
+            ref_wav = await run_in_threadpool(_slice_ref_wav16k, audio_url, ref_start, ref_end)
+        return await run_in_threadpool(_assess_llm, user_wav, reference_text, language, ref_wav)
+    except subprocess.CalledProcessError as ex:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "error": "transcode",
+            "message": "音频转码失败：" + (ex.stderr or b"").decode("utf-8", "ignore")[-300:]})
+    except Exception as ex:
+        return JSONResponse(status_code=500, content={"ok": False, "error": "assess_llm", "message": str(ex)})
+    finally:
+        for p in (user_wav, ref_wav):
+            if p:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
 
 # ---------- Azure key 设置面板（App 内填 key，存了即时生效、无需重启）----------
@@ -676,8 +1158,9 @@ async def api_transcribe(audio: UploadFile = File(...)):
     wav = None
     try:
         wav = await run_in_threadpool(_to_wav16k, raw, suffix)
+        user_sec = _wav_duration_sec(wav)
         text = await run_in_threadpool(_transcribe_text, wav)
-        return {"ok": True, "text": text}
+        return {"ok": True, "text": text, "durations": {"ref_sec": None, "user_sec": user_sec}}
     except subprocess.CalledProcessError as ex:
         return JSONResponse(status_code=400, content={
             "ok": False, "message": "音频转码失败：" + (ex.stderr or b"").decode("utf-8", "ignore")[-300:]})
@@ -827,7 +1310,14 @@ async def api_ipa(word: str = ""):
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "azure": bool(AZURE_KEY), "region": AZURE_REGION}
+    llm_cfg = _get_llm_config()
+    return {
+        "ok": True,
+        "azure": bool(AZURE_KEY),
+        "region": AZURE_REGION,
+        "llm": llm_cfg["configured"],
+        "llm_model": llm_cfg["model"] if llm_cfg["configured"] else "",
+    }
 
 
 # ---------- 练习历史持久化 + 视频孤儿媒体文件清理（零数据库，JSON 落盘）----------

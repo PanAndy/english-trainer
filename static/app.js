@@ -66,9 +66,10 @@ function browserSpeak(text,rate){
   speechSynthesis.speak(u);
 }
 
-// 双音轨隔离：player 专管句子/连读主音频；wordPlayer 专管点词查音标发音，互不抢占 src 与进度
+// 三音轨隔离：player 专管句子/连读主音频；wordPlayer 专管查词发音；recPlayer 专管回听用户录音
 const player = new Audio();
 const wordPlayer = new Audio();
+const recPlayer = new Audio();
 const ttsCache = new Map(), ttsInflight = new Map();
 
 function b64url(b64,mime){
@@ -365,12 +366,15 @@ player.addEventListener('ended',()=>{
   }
   stopHighlight();
   setPlayBtn(false);
+  if(player._onSegDone){ const cb=player._onSegDone; player._onSegDone=null; cb(); return; }
   scheduleLoop();
 });
 
 player.addEventListener('timeupdate',()=>{
   if(player._stopAt!=null && player.currentTime>=player._stopAt){
-    player.pause(); player._stopAt=null; player._atEnd=true; scheduleLoop();
+    player.pause(); player._stopAt=null; player._atEnd=true;
+    if(player._onSegDone){ const cb=player._onSegDone; player._onSegDone=null; cb(); return; }
+    scheduleLoop();
   }
   if(state.mode==='flow' && player._scope==='flow' && !flowSeeking){
     if(!player.paused && !player.ended) state.flowTime=getFlowCurrentTime();
@@ -476,6 +480,7 @@ function jumpTo(num){
   if(isNaN(i)){ updateProgress(); return; }
   i=Math.max(0,Math.min(n-1,i));
   if(i===state.idx){ updateProgress(); return; }
+  clearLastRec();
   state.idx=i; if(state.idxBy[state.mode]!=null) state.idxBy[state.mode]=i;
   blindChecked=false; if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
   ['shadowResult','blindResult'].forEach(id=>document.getElementById(id).innerHTML='');
@@ -871,28 +876,150 @@ document.getElementById('sentence').addEventListener('dblclick',e=>{
   if(m && m[0]) showWordPopup(m[0], e);
 });
 
-// ===== 跟读：录音 → Azure 精准 / 本地 Whisper 基础识别 =====
+// ===== 跟读：录音 → Azure 精准 / AI 教练(多模态双音轨) / 本地 Whisper 基础识别 =====
 const normWords=s=>s.toLowerCase().replace(/[^a-z'\s]/g,' ').split(/\s+/).filter(Boolean);
 const scoreCls=v=>v==null?'mid':(v>=80?'good':v>=60?'mid':'low');
+const ENG_KEY='et_assess_engine';
 let mediaRec=null, recChunks=[], recording=false;
+let lastRecUrl=null, abTimer=null, abActive=false;
+const shadowAttempts=new Map();   // `${histId}:${idx}` -> { count, lastScore }
 const recBtn=document.getElementById('rec');
 const REC_IDLE='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4"/></svg>开始录音跟读';
 const REC_STOP='<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>停止并评分';
 function setRecBtn(rec){ recBtn.innerHTML=rec?REC_STOP:REC_IDLE; recBtn.classList.toggle('recording',rec); }
 
-let assessEngine='azure';
-function setEngine(eng){
+function syncReplayButtons(){
+  const myBtn=document.getElementById('playMyRecBtn');
+  const abBtn=document.getElementById('playABBtn');
+  if(myBtn){
+    const playingMine = !abActive && !recPlayer.paused && !recPlayer.ended && !!recPlayer.src;
+    myBtn.classList.toggle('on', playingMine);
+    myBtn.textContent = playingMine ? '■ 停止我的录音' : '▶ 听我的录音';
+  }
+  if(abBtn){
+    abBtn.classList.toggle('on', abActive);
+    abBtn.textContent = abActive ? '■ 停止对比' : '⇄ 原声/我 对比听';
+  }
+}
+
+function stopRecReplay(){
+  abActive=false;
+  player._onSegDone=null;
+  if(abTimer){ clearTimeout(abTimer); abTimer=null; }
+  recPlayer.pause();
+  syncReplayButtons();
+}
+
+function clearLastRec(){
+  stopRecReplay();
+  if(lastRecUrl){
+    if(typeof URL!=='undefined' && typeof URL.revokeObjectURL==='function'){
+      try{ URL.revokeObjectURL(lastRecUrl); }catch(e){}
+    }
+    lastRecUrl=null;
+  }
+  recPlayer.src='';
+}
+
+recPlayer.addEventListener('play', syncReplayButtons);
+recPlayer.addEventListener('pause', syncReplayButtons);
+recPlayer.addEventListener('ended',()=>{ abActive=false; syncReplayButtons(); });
+
+function playMyRec(){
+  if(!lastRecUrl) return;
+  const wasPlayingMine = !abActive && !recPlayer.paused && !recPlayer.ended;
+  stopRecReplay();
+  if(wasPlayingMine) return;
+  player.pause(); stopWordAudio();
+  if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
+  recPlayer.src=lastRecUrl;
+  recPlayer.currentTime=0;
+  recPlayer.play().catch(()=>{});
+}
+
+function playABCompare(){
+  if(!lastRecUrl) return;
+  if(abActive){
+    stopRecReplay();
+    player.pause();
+    return;
+  }
+  stopRecReplay();
+  stopWordAudio();
+  if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
+  abActive=true;
+  loopBlocked=true;
+  syncReplayButtons();
+  const afterRef=()=>{
+    if(!abActive) return;
+    abTimer=setTimeout(()=>{
+      abTimer=null;
+      if(!abActive || !lastRecUrl) return;
+      recPlayer.src=lastRecUrl;
+      recPlayer.currentTime=0;
+      recPlayer.play().catch(()=>{ abActive=false; syncReplayButtons(); });
+    }, 400);
+  };
+  player._onSegDone=afterRef;
+  if(state.source==='video') playVideoSeg(state.idx);
+  else speak(state.sentences[state.idx]).then(ok=>{
+    if(!ok && abActive){ player._onSegDone=null; afterRef(); }
+  });
+}
+
+function recordShadowAttempt(score){
+  if(score==null || !Number.isFinite(+score)) return '';
+  const key=(state.histId||'tmp')+':'+state.idx;
+  const prev=shadowAttempts.get(key);
+  const count=(prev?prev.count:0)+1;
+  const delta=prev!=null ? Math.round((+score - prev.lastScore)*10)/10 : null;
+  shadowAttempts.set(key, { count, lastScore:+score });
+  if(count<2 || delta==null) return '';
+  if(delta>0) return `<span class="attempt-chip up">第 ${count} 遍 · 较上次 +${delta} 分</span>`;
+  if(delta<0) return `<span class="attempt-chip down">第 ${count} 遍 · 较上次 ${delta} 分</span>`;
+  return `<span class="attempt-chip flat">第 ${count} 遍 · 持平</span>`;
+}
+
+function renderReplayBarHtml(){
+  if(!lastRecUrl) return '';
+  return `<div class="replay-bar">
+    <button class="replay-btn" id="playMyRecBtn" type="button">▶ 听我的录音</button>
+    <button class="replay-btn" id="playABBtn" type="button">⇄ 原声/我 对比听</button>
+  </div>`;
+}
+function bindReplayBar(){
+  const myBtn=document.getElementById('playMyRecBtn');
+  const abBtn=document.getElementById('playABBtn');
+  if(myBtn) myBtn.onclick=()=>playMyRec();
+  if(abBtn) abBtn.onclick=()=>playABCompare();
+  syncReplayButtons();
+}
+
+function loadSavedEngine(){
+  try{
+    const v=localStorage.getItem(ENG_KEY);
+    if(v==='azure'||v==='llm'||v==='browser') return v;
+  }catch(e){}
+  return 'azure';
+}
+let assessEngine=loadSavedEngine();
+function setEngine(eng, save=true){
+  if(eng!=='azure' && eng!=='llm' && eng!=='browser') eng='azure';
   assessEngine=eng;
+  if(save){ try{ localStorage.setItem(ENG_KEY, eng); }catch(e){} }
   document.querySelectorAll('#engSeg button').forEach(b=>b.classList.toggle('on',b.dataset.eng===eng));
   if(recording && mediaRec){ try{ mediaRec.stop(); }catch(e){} }
+  stopRecReplay();
   setRecBtn(false); document.getElementById('shadowResult').innerHTML='';
 }
+setEngine(assessEngine, false);
 document.querySelectorAll('#engSeg button').forEach(b=>b.onclick=()=>setEngine(b.dataset.eng));
 recBtn.onclick=()=>recToggle();
 
 function stopPlaybackForRec(){
   loopBlocked=true;
   if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
+  stopRecReplay();
   stopWordAudio();
   stopHighlight(); player.pause();
   if(typeof speechSynthesis!=='undefined') speechSynthesis.cancel();
@@ -911,12 +1038,23 @@ async function recToggle(){
   mediaRec.onstop=async()=>{
     recording=false; setRecBtn(false); stream.getTracks().forEach(t=>t.stop());
     const blob=new Blob(recChunks,{type:mediaRec.mimeType||'audio/webm'});
-    if(eng==='azure') await sendAssess(blob); else await sendTranscribe(blob);
+    clearLastRec();
+    if(typeof URL!=='undefined' && typeof URL.createObjectURL==='function'){
+      lastRecUrl=URL.createObjectURL(blob);
+    }
+    if(eng==='azure') await sendAssess(blob);
+    else if(eng==='llm') await sendAssessLLM(blob);
+    else await sendTranscribe(blob);
   };
   mediaRec.start(); recording=true; setRecBtn(true);
-  box.innerHTML='<div class="muted">'+(eng==='azure'
-    ? '录音中……读出这句话，读完按一下空格（或点“停止并评分”）。'
-    : '录音中……读出这句话，读完按一下空格结束（本地识别，离线免费）。')+'</div>';
+  const recHint = eng==='llm'
+    ? (state.source==='video'
+      ? '录音中……读完按空格停止，AI 教练将对比视频原声点评。'
+      : '录音中……读完按空格停止，AI 教练将听音点评。')
+    : (eng==='azure'
+      ? '录音中……读出这句话，读完按一下空格（或点“停止并评分”）。'
+      : '录音中……读出这句话，读完按一下空格结束（本地识别，离线免费）。');
+  box.innerHTML='<div class="muted">'+recHint+'</div>';
 }
 
 async function sendAssess(blob){
@@ -938,9 +1076,38 @@ async function sendAssess(blob){
       switchToBrowser('Azure 免费额度用完了，已自动切到基础识别（免费无限），可继续练。下月额度重置后可切回 Azure 精准。'); return;
     }
     if(data.error==='canceled' || /connection|connect|timeout|remote host|ws_open|network|unreachable|underlying_io/.test(m)){
-      box.innerHTML='<div class="hint">连不上 Azure 语音服务器，多半是网络波动（国内连 Azure 偶尔会这样）。<br>·&nbsp;稍等一下<b>再点录音重试一次</b>，通常就好了；<br>·&nbsp;老连不上，就点上方切到「<b>基础(免费无限)</b>」，本地识别、离线也能练。</div>'; return;
+      box.innerHTML='<div class="hint">连不上 Azure 语音服务器，多半是网络波动（国内连 Azure 偶尔会这样）。<br>·&nbsp;稍等一下<b>再点录音重试一次</b>，通常就好了；<br>·&nbsp;老连不上，就点上方切到「<b>AI 教练</b>」或「<b>基础(免费无限)</b>」。</div>'; return;
     }
     box.innerHTML='<div class="hint">'+(data.message||'评分失败')+'</div>'; return;
+  }
+  renderAssess(data);
+}
+
+async function sendAssessLLM(blob){
+  const box=document.getElementById('shadowResult');
+  const seg = (state.source==='video' && state.timing) ? state.timing[state.idx] : null;
+  box.innerHTML='<div class="muted">'+(seg
+    ? 'AI 教练听音点评中……（对比视频原声分析发音与连读，约 5–20 秒）'
+    : 'AI 教练听音点评中……（分析发音、重音与连读，约 5–20 秒）')+'</div>';
+  const fd=new FormData();
+  fd.append('audio', blob, 'rec'+(blob.type.includes('ogg')?'.ogg':'.webm'));
+  fd.append('reference_text', state.sentences[state.idx]);
+  fd.append('accent', state.accent);
+  if(seg && state.audioUrl){
+    fd.append('audio_url', state.audioUrl);
+    fd.append('ref_start', String(seg.start));
+    fd.append('ref_end', String(seg.end));
+  }
+  let res, data;
+  try{ res=await fetch('/api/assess-llm',{method:'POST',body:fd}); data=await res.json(); }
+  catch(e){ box.innerHTML='<div class="hint">请求失败：'+escapeHtml(e.message)+'</div>'+renderReplayBarHtml(); bindReplayBar(); return; }
+  if(res.status===503 && data.error==='not_configured'){
+    box.innerHTML='<div class="warnbox">'+escapeHtml(data.message||'未配置 AI 教练（.env/llm_config.json）。')+' 可切到「Azure 精准」或「基础(免费无限)」继续练。</div>'+renderReplayBarHtml();
+    bindReplayBar(); return;
+  }
+  if(!data.ok){
+    box.innerHTML='<div class="hint">'+escapeHtml(data.message||'AI 教练评分失败')+'</div>'+renderReplayBarHtml();
+    bindReplayBar(); return;
   }
   renderAssess(data);
 }
@@ -954,50 +1121,106 @@ async function sendTranscribe(blob){
   try{ res=await fetch('/api/transcribe',{method:'POST',body:fd}); data=await res.json(); }
   catch(e){ box.innerHTML='<div class="hint">请求失败：'+e.message+'</div>'; return; }
   if(!data.ok){ box.innerHTML='<div class="hint">'+(data.message||'识别失败')+'</div>'; return; }
-  scoreShadowText(data.text||'');
+  scoreShadowText(data.text||'', data.durations||null);
+}
+
+function formatDurationBadge(durations){
+  const seg = (state.source==='video' && state.timing) ? state.timing[state.idx] : null;
+  const refSec = (durations && durations.ref_sec!=null) ? durations.ref_sec
+    : (seg ? Math.round(Math.max(0, seg.end - seg.start)*10)/10 : null);
+  const userSec = (durations && durations.user_sec!=null) ? durations.user_sec : null;
+  if(refSec!=null && userSec!=null) return `<span class="mbadge dur">原声 ${refSec}s · 你 ${userSec}s</span>`;
+  if(userSec!=null) return `<span class="mbadge dur">你的录音 ${userSec}s</span>`;
+  return '';
 }
 
 function renderAssess(data){
-  const s=data.scores;
+  const s=data.scores||{};
+  const isLLM = data.engine==='llm';
   const refWords=(data.words||[]).filter(w=>w.error!=='Insertion');
+  // 顺序归一化匹配，避免句中数字（如 "Almost 4 years"）导致逐词上色偏移
   const spans=[...document.getElementById('sentence').querySelectorAll('.w')];
-  spans.forEach((sp,i)=>{
+  let rCursor=0;
+  spans.forEach(sp=>{
     sp.classList.remove('ok','bad');
-    const w=refWords[i]; if(!w) return;
-    if(w.error==='Omission'||w.error==='Mispronunciation'||(w.accuracy!=null&&w.accuracy<60)) sp.classList.add('bad');
-    else if(w.accuracy!=null&&w.accuracy>=80) sp.classList.add('ok');
+    const sn=normW(sp.textContent);
+    let hit=null;
+    for(let k=rCursor; k<Math.min(refWords.length, rCursor+4); k++){
+      if(normW(refWords[k].word)===sn){ hit=refWords[k]; rCursor=k+1; break; }
+    }
+    if(!hit && rCursor<refWords.length){ hit=refWords[rCursor++]; }
+    if(!hit) return;
+    if(hit.error==='Omission'||hit.error==='Mispronunciation'||(hit.accuracy!=null&&hit.accuracy<60)) sp.classList.add('bad');
+    else if(hit.accuracy!=null&&hit.accuracy>=80) sp.classList.add('ok');
   });
 
   const cell=(lab,v)=>`<div class="scell"><div class="lab">${lab}</div><div class="num ${scoreCls(v)}">${v==null?'—':v}</div></div>`;
   const overall=s.pronunciation;
+  const attemptHtml=recordShadowAttempt(overall);
+  const refBadge=data.compared_with_ref?'<span class="mbadge">已对比视频原声</span>':'';
+  const durBadge=formatDurationBadge(data.durations);
+
   const chips=(data.words||[]).map((w,i)=>{
     let cls,extra='';
     if(w.error==='Omission'){ cls='omit'; }
     else if(w.error==='Insertion'){ cls='ins'; extra='+'; }
     else cls=scoreCls(w.accuracy);
-    const hasPh=(w.phonemes&&w.phonemes.length);
-    return `<span class="wchip ${cls}" data-i="${i}"${hasPh?'':' style="cursor:default"'}>${extra}${w.word}</span>`;
+    const interactive = Boolean((w.phonemes&&w.phonemes.length) || w.tip || isLLM);
+    return `<span class="wchip ${cls}" data-i="${i}"${interactive?'':' style="cursor:default"'}>${extra}${escapeHtml(w.word)}</span>`;
   }).join('');
 
+  let coachHtml='';
+  if(data.coach && (data.coach.summary || (data.coach.issues&&data.coach.issues.length) || data.coach.linking_guide)){
+    const c=data.coach;
+    const listHtml=(c.issues&&c.issues.length)
+      ? `<ul class="coach-list">${c.issues.map(it=>`<li>${escapeHtml(it)}</li>`).join('')}</ul>` : '';
+    const linkHtml=c.linking_guide
+      ? `<div class="coach-link"><span class="clab">重音/连读</span>${escapeHtml(c.linking_guide)}</div>` : '';
+    coachHtml=`<div class="coach-box">
+      <div class="coach-head">AI 教练点评</div>
+      ${c.summary?`<div class="coach-sum">${escapeHtml(c.summary)}</div>`:''}
+      ${listHtml}${linkHtml}
+    </div>`;
+  }
+
+  const chipHint = isLLM
+    ? '逐词得分（绿好/黄中/红差，删除线=漏读，斜体+=多读）·点词听标准音并看纠音提示：'
+    : '逐词得分（绿好/黄中/红差，删除线=漏读，斜体+=多读）·点词看音素：';
+
   document.getElementById('shadowResult').innerHTML=
-    `<div class="feedback"><span class="score ${scoreCls(overall)}">${overall==null?'—':overall}分</span>
-       <span class="muted"> 发音综合得分</span></div>
+    `${renderReplayBarHtml()}
+     <div class="feedback score-head">
+       <span class="score ${scoreCls(overall)}">${overall==null?'—':overall}分</span>
+       <span class="muted">${isLLM?'AI 教练综合得分':'发音综合得分'}</span>
+       ${attemptHtml}${refBadge}${durBadge}
+     </div>
      <div class="scoregrid">
        ${cell('准确度',s.accuracy)}${cell('流利度',s.fluency)}${cell('完整度',s.completeness)}${cell('韵律',s.prosody)}
      </div>
+     ${coachHtml}
      <div class="pill" style="margin-top:12px;">识别到：<strong>${escapeHtml(data.recognized||'（没听清）')}</strong></div>
-     <div class="muted" style="margin-top:12px;">逐词得分（绿好/黄中/红差，删除线=漏读，斜体+=多读）·点词看音素：</div>
+     <div class="muted" style="margin-top:12px;">${chipHint}</div>
      <div class="words">${chips}</div>
      <div class="phbox" id="phbox"></div>`;
+
+  bindReplayBar();
 
   const words=data.words||[];
   document.querySelectorAll('#shadowResult .wchip').forEach(c=>c.onclick=()=>{
     const w=words[+c.dataset.i]; const ph=document.getElementById('phbox');
-    if(!w.phonemes||!w.phonemes.length){ ph.style.display='none'; return; }
+    const hasPh=Boolean(w.phonemes&&w.phonemes.length);
+    const hasTip=Boolean(w.tip);
+    if(isLLM && w.word) speakWord(normW(w.word));
+    if(!hasPh && !hasTip){ ph.style.display='none'; return; }
     document.querySelectorAll('#shadowResult .wchip').forEach(x=>x.classList.remove('sel'));
     c.classList.add('sel'); ph.style.display='block';
-    ph.innerHTML=`<div class="pht">“${escapeHtml(w.word)}” 音素得分${w.accuracy!=null?'（整词 '+w.accuracy+'）':''}：</div>`
-      +`<div class="phs">${w.phonemes.map(p=>`<span class="ph ${scoreCls(p.score)}">${escapeHtml(p.p)} ${p.score}</span>`).join('')}</div>`;
+    if(hasPh){
+      ph.innerHTML=`<div class="pht">“${escapeHtml(w.word)}” 音素得分${w.accuracy!=null?'（整词 '+w.accuracy+'）':''}：</div>`
+        +`<div class="phs">${w.phonemes.map(p=>`<span class="ph ${scoreCls(p.score)}">${escapeHtml(p.p)} ${p.score}</span>`).join('')}</div>`;
+    } else {
+      ph.innerHTML=`<div class="pht">“${escapeHtml(w.word)}” 纠音建议${w.accuracy!=null?'（得分 '+w.accuracy+'）':''}：</div>`
+        +`<div class="ph-tip">${escapeHtml(w.tip)}</div>`;
+    }
   });
 }
 
@@ -1005,7 +1228,7 @@ function switchToBrowser(msg){
   setEngine('browser');
   document.getElementById('shadowResult').innerHTML='<div class="warnbox">'+msg+'</div>';
 }
-function scoreShadowText(heard){
+function scoreShadowText(heard, durations=null){
   const target=normWords(state.sentences[state.idx]); const said=normWords(heard);
   let p=0,matched=0;
   const marks=target.map(w=>{
@@ -1015,16 +1238,20 @@ function scoreShadowText(heard){
     return f;
   });
   const pct=Math.round(matched/Math.max(1,target.length)*100);
+  const attemptHtml=recordShadowAttempt(pct);
+  const durBadge=formatDurationBadge(durations);
   let wi=0;
   document.getElementById('sentence').querySelectorAll('.w').forEach(s=>{
     s.classList.remove('ok','bad'); s.classList.add(marks[wi++]?'ok':'bad');
   });
   const cls=pct>=80?'good':pct>=50?'mid':'low';
   document.getElementById('shadowResult').innerHTML=
-    `<div class="pill">识别到：<strong>${escapeHtml(heard||'（没听清）')}</strong></div>
-     <div class="feedback"><span class="score ${cls}">${pct}分</span>
-     <span class="muted"> 读对 ${matched}/${target.length} 词</span></div>
-     <div class="warnbox">这是<strong>文字识别匹配</strong>非真实发音评测。配置 Azure 后即为音素级评分。</div>`;
+    `${renderReplayBarHtml()}
+     <div class="pill">识别到：<strong>${escapeHtml(heard||'（没听清）')}</strong></div>
+     <div class="feedback score-head"><span class="score ${cls}">${pct}分</span>
+     <span class="muted"> 读对 ${matched}/${target.length} 词</span>${attemptHtml}${durBadge}</div>
+     <div class="warnbox">这是<strong>文字识别匹配</strong>非真实发音评测。切到「AI 教练」或配置 Azure 可获得真实发音评估。</div>`;
+  bindReplayBar();
 }
 
 // ===== 盲听：编辑距离对齐，标注 对 / 听错 / 漏听 / 多写 =====
@@ -1191,7 +1418,7 @@ function showHomeView(){
     state.flowTime=getFlowCurrentTime();
   }
   ++playGen; ++flowPrepGen;
-  player.pause(); stopWordAudio();
+  player.pause(); stopWordAudio(); clearLastRec();
   if(typeof speechSynthesis!=='undefined') speechSynthesis.cancel();
   if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
   if(recording && mediaRec){ try{ mediaRec.stop(); }catch(e){} }
@@ -1286,7 +1513,7 @@ function setMode(mode){
   ++playGen; ++flowPrepGen; flowLoading=false; flowSeeking=false; flowSeekDirty=false;
   if(flowClickTimer){ clearTimeout(flowClickTimer); flowClickTimer=null; }
   clearFlowManualScroll();
-  player.pause(); stopWordAudio();
+  player.pause(); stopWordAudio(); clearLastRec();
   if(typeof speechSynthesis!=='undefined') speechSynthesis.cancel();
   player._stopAt=null; player._scope=null; pendingSeek=null;
   stopHighlight();
@@ -1315,6 +1542,7 @@ document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{ if(state.mode!==t.d
 // ===== 单句导航与播放控件 =====
 function go(d){
   const n=state.sentences.length; if(!n) return;
+  clearLastRec();
   state.idx=(state.idx+d+n)%n;
   if(state.idxBy[state.mode]!=null) state.idxBy[state.mode]=state.idx;
   blindChecked=false;
@@ -1345,6 +1573,7 @@ document.getElementById('loopBtn').onclick=()=>{
 };
 
 playBtn.onclick=()=>{
+  stopRecReplay();
   if(!player.paused || loopTimer){
     if(state.mode==='flow' && player._scope==='flow' && !player.paused && !player.ended) state.flowTime=getFlowCurrentTime();
     player.pause();
