@@ -100,6 +100,24 @@ Some versions in `requirements.txt` are pinned because newer ones crash on some 
 
 If a pinned version genuinely won't install on the target platform, tell the user before changing it.
 
+## RFC Archiving (Required for Major Features & Bug Fixes)
+
+All major features, refactors, and non-trivial bug fixes MUST be documented and archived as an RFC
+under `docs/rfcs/` and committed alongside the code changes:
+
+- **Naming**: `docs/rfcs/NNNN-<short-kebab-title>.md` (4-digit zero-padded sequential number, e.g.,
+  `0001-ui-navigation-and-modular-refactor.md`, `0002-vtt-word-level-sentence-splitting.md`).
+  Check existing files in `docs/rfcs/` first and increment the highest number by 1.
+- **Required sections**:
+  1. **Metadata**: Status (`已实施` / `提议中`), Date, Scope (affected files/modules).
+  2. **Problem / Motivation**: Root cause or user pain points being addressed.
+  3. **Design & Changes**: Key architecture/interaction decisions, diagrams where helpful, and
+     concrete module/API changes.
+  4. **Impact Analysis**: Backward compatibility, affected modes/platforms, data/migration impact,
+     and performance considerations.
+  5. **Verification**: Automated and manual test coverage & results.
+- Small typos, single-line cosmetic tweaks, or doc-only edits do not require an RFC.
+
 ## Notes for the agent
 
 - Never commit `azure_key.txt`, `cookies.txt`, `*.key`, `.env`, or the `media/` folder — they are
