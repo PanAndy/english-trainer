@@ -70,10 +70,43 @@
   .sentence .w.ok{ color:var(--green); }
   .sentence .w.bad{ color:var(--bad); text-decoration:underline wavy var(--bad); text-underline-offset:4px; }
 
-  /* 连读通读 */
+  /* 连读通读（沉浸双区：顶部控制固定，底部正文独立滚动跟随） */
+  #trainer.flow-mode{ height:100vh; height:100dvh; min-height:0; padding:20px 0; justify-content:center; }
+  #trainer.flow-mode > .card{ position:relative; display:flex; flex-direction:column;
+    max-height:calc(100vh - 40px); max-height:calc(100dvh - 40px); min-height:0; overflow:hidden; padding:22px 26px 18px; }
+  #trainer.flow-mode .tabs{ margin-bottom:16px; flex:none; }
+  #trainer.flow-mode .srcTitle, #trainer.flow-mode .progress,
+  #trainer.flow-mode .controls, #trainer.flow-mode .flowbar{ flex:none; }
+  #trainer.flow-mode .controls{ margin-top:14px; }
+  #trainer.flow-mode #sentence{
+    display:block; flex:1 1 auto; min-height:0; overflow-y:auto;
+    margin:16px -12px 0; padding:14px 12px 32px;
+    border-top:1px solid var(--line);
+    overscroll-behavior:contain;
+    scrollbar-width:thin; scrollbar-color:#cfd9e6 transparent;
+  }
+  #trainer.flow-mode #sentence::-webkit-scrollbar{ width:6px; }
+  #trainer.flow-mode #sentence::-webkit-scrollbar-thumb{ background:#cfd9e6; border-radius:99px; }
+  #trainer.flow-mode #sentence::-webkit-scrollbar-thumb:hover{ background:#aab8ca; }
+  .follow-btn{ position:absolute; right:26px; bottom:20px; z-index:6;
+    display:none; align-items:center; gap:5px;
+    padding:7px 14px; border-radius:999px; font-size:12px; font-weight:600;
+    background:rgba(255,255,255,.96); color:var(--blue); border:1px solid #cfe0fc;
+    box-shadow:0 6px 18px rgba(47,128,237,.16); backdrop-filter:blur(6px); }
+  .follow-btn:hover{ background:var(--blue); color:#fff; border-color:var(--blue); }
   .passage{ font-size:23px; font-weight:500; line-height:1.95; letter-spacing:.3px; }
-  .passage .fw{ border-radius:5px; padding:0 2px; transition:.1s; }
+  .passage .fw{ border-radius:5px; padding:0 2px; transition:.1s; cursor:pointer; }
+  .passage .fw:hover{ background:var(--soft); }
   .passage .fw.cur{ background:var(--blue-soft); color:var(--blue); }
+  .flowbar{ display:flex; align-items:center; gap:10px; margin-top:14px;
+    background:var(--soft); border-radius:10px; padding:7px 12px; }
+  .flowbar .ftime{ font-size:12px; font-weight:600; color:var(--muted);
+    font-variant-numeric:tabular-nums; min-width:38px; text-align:center; user-select:none; }
+  .flowbar input[type=range].fseek{ flex:1; width:auto; margin:0; cursor:pointer; }
+  .flowbar input[type=range].fseek:disabled{ opacity:.45; cursor:default; }
+  .flowbar .freset{ flex:none; width:28px; height:28px; padding:0; border-radius:7px;
+    background:transparent; color:var(--muted); display:inline-flex; align-items:center; justify-content:center; }
+  .flowbar .freset:hover{ background:#e2eaf4; color:var(--blue); }
 
   .controls{ display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin-top:18px; }
   .seg{ display:inline-flex; background:var(--soft); border-radius:10px; padding:4px; }
@@ -233,7 +266,16 @@
         <div class="speed">语速 <input type="range" id="rate" min="0" max="100" step="1" value="50"> <span id="rateVal">1.0x</span></div>
         <button class="ghost" id="loopBtn" title="循环播放当前句，每遍之间留空隙给你写">循环</button>
       </div>
+      <div class="flowbar" id="flowBar" style="display:none;">
+        <span class="ftime" id="flowCur">0:00</span>
+        <input type="range" id="flowSeek" class="fseek" min="0" max="1000" step="1" value="0" aria-label="播放进度">
+        <span class="ftime" id="flowDur">--:--</span>
+        <button class="freset" id="flowRestart" title="从头播放" aria-label="从头播放"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></button>
+      </div>
       <div class="sentence" id="sentence"></div>
+      <button class="follow-btn" id="flowFollowBtn" type="button" title="立即回到当前播放位置">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>回到播放位置
+      </button>
       <div class="controls" id="navRow">
         <button class="ghost" id="prev">← 上一句</button>
         <button class="ghost" id="next">下一句 →</button>
@@ -282,7 +324,7 @@
     </div>
   </div>
 
-  <div class="foot">点句子里任意单词即可发音、看音标</div>
+  <div class="foot" id="footHint">点句子里任意单词即可发音、看音标</div>
 </div>
 
 <!-- 音标弹层：点词即发音，这里只显示音标；点它可重听 -->
@@ -293,7 +335,7 @@
 
 <script>
 const state = { sentences:[], idx:0, idxBy:{blind:0,listen:0,shadow:0}, accent:'en-US', voice:'en-US-AvaNeural',
-  rate:1.0, mode:'blind', source:'text', timing:null, audioUrl:null, loop:false };
+  rate:1.0, mode:'blind', source:'text', timing:null, audioUrl:null, loop:false, flowTime:null };
 // idxBy：盲听/听力/跟读各记各的进度，互不相干；source: 'text'(Edge TTS) | 'video'(真人原声片段)
 let blindChecked=false;  // 这句是否已比对过：管 Enter 行为（未比对=比对 / 已比对=下一句）
 let loopTimer=null;      // 循环播放的等待计时器
@@ -350,61 +392,222 @@ function browserSpeak(text,rate){
 }
 
 const player=new Audio();
-const ttsCache=new Map();        // key -> {url, marks}，缓存已合成音频
-let hlSpans=[], hlTimes=[], rafId=null;
+const ttsCache=new Map(), ttsInflight=new Map();   // key -> {url, marks}，缓存已合成音频并合并并发请求
+let hlSpans=[], hlTimes=[], hlPrev=-1, rafId=null;
+let pendingSeek=null, flowPrepGen=0, flowLoading=false, flowSeeking=false, flowSeekDirty=false;
+const FLOW_RESUME_MS=2500;
+let flowManualScroll=false, flowManualTimer=null, flowScrollbarActive=false, lastFlowTargetTop=-1;
 function b64url(b64,mime){ const bin=atob(b64),u8=new Uint8Array(bin.length);
   for(let i=0;i<bin.length;i++)u8[i]=bin.charCodeAt(i); return URL.createObjectURL(new Blob([u8],{type:mime})); }
-function ttsKey(text,rate){ return state.voice+'|'+rate+'|'+text; }
-async function ttsFetch(text,rate){
-  const key=ttsKey(text,rate);
+function ttsKey(text,rate,voice=state.voice){ return voice+'|'+rate+'|'+text; }
+async function ttsFetch(text,rate,voice=state.voice){
+  const key=ttsKey(text,rate,voice);
   if(ttsCache.has(key)) return ttsCache.get(key);
-  const res=await fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({text,voice:state.voice,rate})});
-  if(!res.ok) throw new Error('tts');
-  const data=await res.json();
-  const val={ url:b64url(data.audio_b64,data.mime), marks:data.marks||[] };
-  ttsCache.set(key,val); return val;
+  if(ttsInflight.has(key)) return ttsInflight.get(key);
+  const p=(async()=>{
+    const res=await fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({text,voice,rate})});
+    if(!res.ok) throw new Error('tts');
+    const data=await res.json();
+    const val={ url:b64url(data.audio_b64,data.mime), marks:data.marks||[] };
+    ttsCache.set(key,val); return val;
+  })();
+  ttsInflight.set(key,p);
+  try{ return await p; } finally{ ttsInflight.delete(key); }
 }
 function prefetch(text){ if(text) ttsFetch(text,state.rate).catch(()=>{}); }   // 预取：点播放就秒响
 
+function setPlayerTime(t){
+  if(!Number.isFinite(t) || t<0) t=0;
+  if(player.readyState>=1){
+    pendingSeek=null;
+    try{ player.currentTime=Math.min(t, player.duration>0 ? player.duration : t); }catch(e){}
+  } else {
+    pendingSeek=t;
+  }
+}
+player.addEventListener('loadedmetadata',()=>{
+  if(pendingSeek!=null){
+    const t=pendingSeek; pendingSeek=null;
+    try{ player.currentTime=Math.min(t, player.duration>0 ? player.duration : t); }catch(e){}
+  }
+  if(state.mode==='flow') syncFlowBar();
+});
+player.addEventListener('durationchange',()=>{ if(state.mode==='flow') syncFlowBar(); });
+player.addEventListener('seeked',()=>{
+  if(state.mode==='flow' && player._scope==='flow' && !flowSeeking) syncFlowBar();
+});
+
+function fmtClock(sec){
+  if(!Number.isFinite(sec) || sec<0) sec=0;
+  const s=Math.floor(sec), h=Math.floor(s/3600), m=Math.floor((s%3600)/60), r=s%60;
+  const pad=n=>n<10?'0'+n:''+n;
+  return h>0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
+}
+function getFlowDuration(){
+  if(player._scope==='flow' && Number.isFinite(player.duration) && player.duration>0) return player.duration;
+  if(state.source==='video'){
+    if(player._kind==='video' && Number.isFinite(player.duration) && player.duration>0) return player.duration;
+    if(state.timing && state.timing.length) return state.timing[state.timing.length-1].end || 0;
+  }
+  return 0;
+}
+function syncFlowBar(ctOverride){
+  if(state.mode!=='flow') return;
+  const seek=document.getElementById('flowSeek');
+  const curEl=document.getElementById('flowCur'), durEl=document.getElementById('flowDur');
+  const dur=getFlowDuration();
+  let ct = ctOverride!=null ? ctOverride
+    : (player._scope==='flow' ? (pendingSeek!=null ? pendingSeek : player.currentTime) : (state.flowTime||0));
+  if(!Number.isFinite(ct) || ct<0) ct=0;
+  if(dur>0 && ct>dur) ct=dur;
+  seek.disabled = !(dur>0);
+  if(!flowSeeking){
+    seek.value = dur>0 ? Math.round((ct/dur)*1000) : 0;
+    const curTxt=fmtClock(ct);
+    if(curEl.textContent!==curTxt) curEl.textContent=curTxt;
+  }
+  const durTxt = (flowLoading && !(dur>0)) ? '加载中…' : (dur>0 ? fmtClock(dur) : '--:--');
+  if(durEl.textContent!==durTxt) durEl.textContent=durTxt;
+}
+
+function updateFollowBtn(){
+  const btn=document.getElementById('flowFollowBtn');
+  if(!btn) return;
+  btn.style.display = (state.mode==='flow' && flowManualScroll && hlPrev>=0) ? 'inline-flex' : 'none';
+}
+function clearFlowManualScroll(){
+  flowManualScroll=false; flowScrollbarActive=false; lastFlowTargetTop=-1;
+  if(flowManualTimer){ clearTimeout(flowManualTimer); flowManualTimer=null; }
+  updateFollowBtn();
+}
+function scrollFlowToActive(behavior='smooth', force=false){
+  if(state.mode!=='flow' || flowManualScroll) return;
+  if(hlPrev<0 || !hlSpans[hlPrev]) return;
+  const box=document.getElementById('sentence'), sp=hlSpans[hlPrev];
+  if(!box || box.scrollHeight<=box.clientHeight) return;
+  const boxRect=box.getBoundingClientRect(), spRect=sp.getBoundingClientRect();
+  const maxTop=Math.max(0, box.scrollHeight-box.clientHeight);
+  const idealOffset=box.clientHeight*0.32;
+  const target=Math.max(0, Math.min(maxTop, Math.round(box.scrollTop + (spRect.top - boxRect.top) - idealOffset)));
+  if(!force && lastFlowTargetTop>=0 && Math.abs(target-lastFlowTargetTop)<12) return;
+  lastFlowTargetTop=target;
+  if(Math.abs(box.scrollTop-target)<2) return;
+  if(typeof box.scrollTo==='function') box.scrollTo({ top:target, behavior });
+  else box.scrollTop=target;
+}
+function resumeFlowAutoScroll(behavior='smooth'){
+  clearFlowManualScroll();
+  scrollFlowToActive(behavior, true);
+}
+function armFlowResumeTimer(){
+  if(flowManualTimer) clearTimeout(flowManualTimer);
+  flowManualTimer=setTimeout(()=>{
+    flowManualTimer=null;
+    if(state.mode!=='flow' || !flowManualScroll) return;
+    if(window.getSelection && window.getSelection().toString().trim()){
+      armFlowResumeTimer(); return;
+    }
+    flowScrollbarActive=false;
+    if(hlPrev>=0 && hlSpans[hlPrev]) resumeFlowAutoScroll('smooth');
+    else clearFlowManualScroll();
+  }, FLOW_RESUME_MS);
+}
+function enterFlowManualScroll(cancelSmooth=false){
+  if(state.mode!=='flow') return;
+  const box=document.getElementById('sentence');
+  if(!box || box.scrollHeight<=box.clientHeight) return;
+  if(cancelSmooth && !flowManualScroll){
+    const cur=box.scrollTop;
+    if(typeof box.scrollTo==='function') box.scrollTo({ top:cur, behavior:'auto' });
+    else box.scrollTop=cur;
+  }
+  flowManualScroll=true; lastFlowTargetTop=-1;
+  updateFollowBtn();
+  armFlowResumeTimer();
+}
+
+function clearCurHighlight(){
+  if(hlPrev>=0 && hlSpans[hlPrev]) hlSpans[hlPrev].classList.remove('cur');
+  else hlSpans.forEach(s=>s.classList.remove('cur'));
+  hlPrev=-1;
+  updateFollowBtn();
+}
 function stopHighlight(){ if(rafId)cancelAnimationFrame(rafId); rafId=null;
-  hlSpans.forEach(s=>s.classList.remove('cur')); hlSpans=[]; hlTimes=[]; }
+  clearCurHighlight(); hlSpans=[]; hlTimes=[]; }
+function updateFlowSentenceCounter(spanIdx){
+  if(state.mode!=='flow') return;
+  const n=state.sentences.length, el=document.getElementById('progress');
+  const sp=spanIdx>=0 ? hlSpans[spanIdx] : null;
+  const si=sp && sp.dataset.si!=null ? +sp.dataset.si : -1;
+  el.textContent = si>=0 ? `全文 · 第 ${si+1} / ${n} 句` : `全文 · ${n} 句`;
+}
+function applyHighlightAt(ct){
+  if(!hlTimes.length) return -1;
+  let idx=-1;
+  for(let i=0;i<hlTimes.length;i++){ if(hlTimes[i]<=ct+0.02) idx=i; else break; }
+  if(idx!==hlPrev){                                          // 只动变化的两个词块，别每帧遍历全部
+    if(hlPrev>=0 && hlSpans[hlPrev]) hlSpans[hlPrev].classList.remove('cur');
+    if(idx>=0 && hlSpans[idx]) hlSpans[idx].classList.add('cur');
+    hlPrev=idx;
+    updateFlowSentenceCounter(idx);
+    if(state.mode==='flow' && idx>=0){
+      if(flowSeeking){ clearFlowManualScroll(); scrollFlowToActive('auto', true); }
+      else if(flowManualScroll) updateFollowBtn();
+      else scrollFlowToActive('smooth', false);
+    }
+  }
+  return idx;
+}
 function startTick(){
-  let prev=-1;
-  const tick=()=>{ const ct=player.currentTime; let idx=-1;
-    for(let i=0;i<hlTimes.length;i++){ if(hlTimes[i]<=ct) idx=i; else break; }
-    if(idx!==prev){                                          // 只动变化的两个词块，别每帧遍历全部
-      if(prev>=0 && hlSpans[prev]) hlSpans[prev].classList.remove('cur');
-      if(idx>=0 && hlSpans[idx]) hlSpans[idx].classList.add('cur');
-      prev=idx;
+  const tick=()=>{ const ct=player.currentTime;
+    if(!flowSeeking){
+      applyHighlightAt(ct);
+      if(state.mode==='flow' && player._scope==='flow') syncFlowBar(ct);
     }
     rafId = (player.paused || player.ended) ? null : requestAnimationFrame(tick);  // 暂停/结束就停，别永远空转
   };
   if(rafId)cancelAnimationFrame(rafId); rafId=requestAnimationFrame(tick);
 }
-player.addEventListener('ended',stopHighlight);
+player.addEventListener('ended',()=>{
+  if(rafId){ cancelAnimationFrame(rafId); rafId=null; }
+  if(state.mode==='flow' && player._scope==='flow'){
+    state.flowTime=null;
+    clearFlowManualScroll();
+    clearCurHighlight();
+    updateFlowSentenceCounter(-1);
+    syncFlowBar(getFlowDuration());
+  } else {
+    stopHighlight();
+  }
+});
 // 视频原声：放到片段结束点就停（单句模式用；连读模式 _stopAt=null 一路放到底）
 player.addEventListener('timeupdate',()=>{
   if(player._stopAt!=null && player.currentTime>=player._stopAt){ player.pause(); player._stopAt=null; player._atEnd=true; scheduleLoop(); }
+  if(state.mode==='flow' && player._scope==='flow' && !flowSeeking){
+    if(!player.paused && !player.ended) state.flowTime=player.currentTime;
+    syncFlowBar();
+  }
 });
-// 循环播放：一遍结束后留空隙再自动重播当前句（盲听记不住时不用反复点）
+// 循环播放：一遍结束后留空隙再自动重播当前句（连读开启循环时则整篇重播）
 function scheduleLoop(){
-  if(!state.loop || state.mode==='flow' || player._word || loopBlocked) return;   // 单词发音/录音中 → 不循环整句
+  if(!state.loop || player._word || loopBlocked) return;   // 单词发音/录音中 → 不循环整句
   if(loopTimer) clearTimeout(loopTimer);
-  loopTimer=setTimeout(()=>{ loopTimer=null; if(state.loop) playSentence(state.idx); }, 1300);
+  loopTimer=setTimeout(()=>{ loopTimer=null; if(!state.loop) return;
+    state.mode==='flow' ? playFlowAny() : playSentence(state.idx); }, 1300);
 }
 
 // ---- 视频原声播放：按句子时间戳播放音频片段（不重新合成）----
 function playVideoSeg(idx){
   const seg=state.timing&&state.timing[idx]; if(!seg) return;
   stopHighlight(); player.pause(); speechSynthesis.cancel();
-  player._word=false;
+  pendingSeek=null; player._word=false; player._scope='seg';
   if(player._kind!=='video'){ player.src=state.audioUrl; player._kind='video'; }
   player.playbackRate=state.rate;
   const nx=state.timing[idx+1];   // 缓冲到下一句开始前：尽量放完最后一个词的尾音，又不串到下一句
   player._stopAt = nx ? Math.min(seg.end+0.6, nx.start+0.3) : seg.end+0.6;
   player._atEnd=false;
-  try{ player.currentTime=seg.start; }catch(e){}
+  setPlayerTime(seg.start);
   player.play().catch(()=>{});
 }
 // 按当前来源决定单句怎么播
@@ -417,16 +620,20 @@ function playSentence(idx){
 let playGen=0;   // 播放号牌：连点时只放最新一次，丢弃过期的
 async function speak(text,opts={}){
   const myGen=++playGen;
-  const rate=opts.rate!=null?opts.rate:state.rate;
+  const rate=opts.rate!=null?opts.rate:state.rate, voice=state.voice;
   if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }   // 新发音取代待执行的循环重播
+  pendingSeek=null;
   player._word=!!opts.word;        // 单词发音：播完不要触发整句循环
   stopHighlight();
   player.pause();                 // 立刻停掉上一段，避免叠音
   speechSynthesis.cancel();
   try{
-    const {url,marks}=await ttsFetch(text,rate);
+    const {url,marks}=await ttsFetch(text,rate,voice);
     if(myGen!==playGen) return false;    // 已被更新的点击取代 → 不播
-    player.src=url; player.playbackRate=1; player._kind='tts'; player._stopAt=null; player._atEnd=false;
+    player.src=url; player._kind='tts'; player._stopAt=null; player._atEnd=false;
+    player._scope = opts.word ? 'word' : (opts.flow ? 'flow' : 'seg');
+    player._synthVoice=voice; player._synthRate=rate;
+    player.playbackRate = opts.word ? 1 : Math.max(0.25, Math.min(4, state.rate/rate));
     if(opts.onmarks)opts.onmarks(marks);
     await player.play(); return true;
   }catch(e){ if(myGen===playGen) browserSpeak(text,rate); return false; }
@@ -465,13 +672,31 @@ function renderSentence(){
   el.querySelectorAll('.w').forEach(s=>s.addEventListener('click',e=>showWordPopup(s.textContent,e)));
 }
 
-// ---- 连读通读渲染 + 逐词高亮朗读 ----
+// ---- 连读通读渲染 + 逐词高亮朗读 + 进度条跳播 ----
 let flowRanges=[], flowText='';
+function bindFlowSpans(marks){
+  hlSpans=[...document.querySelectorAll('#sentence .fw')];
+  hlPrev=-1;
+  if(state.source==='video') hlTimes=(state.timing||[]).map(s=>s.start);
+  else if(marks) hlTimes=alignTimes(hlSpans.map(s=>normW(s.textContent)), marks);
+}
+function bindFlowClicks(root){
+  root.querySelectorAll('.fw').forEach(sp=>sp.addEventListener('click',async()=>{
+    if(window.getSelection && window.getSelection().toString().trim()) return;
+    const i=+sp.dataset.i;
+    if(player._scope!=='flow' || !hlTimes.length || (state.source!=='video' && player._synthVoice!==state.voice)){
+      const ok=await prepareFlowAudio();
+      if(!ok) return;
+    }
+    if(i>=0 && i<hlTimes.length){ clearFlowManualScroll(); seekFlowTo(hlTimes[i]||0, true); }
+  }));
+}
 function renderFlow(){
   const el=document.getElementById('sentence');
   if(state.source==='video'){   // 视频只有句级时间戳 → 整句为高亮单位
-    el.style.display='flex';
-    el.innerHTML=`<div class="passage">${state.sentences.map((s,i)=>`<span class="fw" data-i="${i}">${s}</span>`).join(' ')}</div>`;
+    el.style.display='block';
+    el.innerHTML=`<div class="passage">${state.sentences.map((s,i)=>`<span class="fw" data-i="${i}" data-si="${i}">${escapeHtml(s)}</span>`).join(' ')}</div>`;
+    bindFlowClicks(el);
     return;
   }
   flowRanges=[]; let text='', html='';
@@ -479,12 +704,13 @@ function renderFlow(){
     if(si>0){ text+=' '; html+=' '; }
     s.split(/(\s+)/).forEach(tok=>{
       const start=text.length;
-      if(/\S/.test(tok)){ flowRanges.push(start); html+=`<span class="fw" data-i="${flowRanges.length-1}">${tok}</span>`; }
+      if(/\S/.test(tok)){ flowRanges.push(start); html+=`<span class="fw" data-i="${flowRanges.length-1}" data-si="${si}">${escapeHtml(tok)}</span>`; }
       else html+=tok;
       text+=tok;
     });
   });
-  flowText=text; el.style.display='flex'; el.innerHTML=`<div class="passage">${html}</div>`;
+  flowText=text; el.style.display='block'; el.innerHTML=`<div class="passage">${html}</div>`;
+  bindFlowClicks(el);
 }
 const normW=s=>s.toLowerCase().replace(/[^a-z']/g,'');
 function alignTimes(words,marks){
@@ -494,27 +720,98 @@ function alignTimes(words,marks){
   let last=0; for(let i=0;i<times.length;i++){ if(times[i]==null)times[i]=last; else last=times[i]; }
   return times;
 }
+async function prepareFlowAudio(){
+  const myPrep=++flowPrepGen;
+  if(state.mode!=='flow' || !state.sentences.length) return false;
+  if(state.source==='video'){
+    flowLoading=false;
+    bindFlowSpans();
+    pendingSeek=null; player._word=false; player._stopAt=null; player._atEnd=false;
+    if(player._kind!=='video'){ player.preload='metadata'; player.src=state.audioUrl; player._kind='video'; }
+    player._scope='flow';
+    player.playbackRate=state.rate;
+    const initT = state.flowTime!=null ? state.flowTime : ((state.timing&&state.timing[0])?state.timing[0].start:0);
+    setPlayerTime(initT);
+    if(state.flowTime!=null){ applyHighlightAt(initT); requestAnimationFrame(()=>scrollFlowToActive('auto', true)); }
+    syncFlowBar(initT);
+    return true;
+  }
+  if(!flowText){ syncFlowBar(0); return false; }
+  const synthRate=state.rate, synthVoice=state.voice;
+  flowLoading=true; syncFlowBar(state.flowTime||0);
+  try{
+    const {url,marks}=await ttsFetch(flowText,synthRate,synthVoice);
+    if(myPrep!==flowPrepGen || state.mode!=='flow' || state.source==='video' || synthVoice!==state.voice) return false;
+    flowLoading=false;
+    bindFlowSpans(marks);
+    pendingSeek=null; player._word=false; player._stopAt=null; player._atEnd=false;
+    player.src=url; player._kind='tts'; player._scope='flow';
+    player._synthVoice=synthVoice; player._synthRate=synthRate;
+    player.playbackRate=Math.max(0.25, Math.min(4, state.rate/synthRate));
+    const initT = state.flowTime!=null ? state.flowTime : 0;
+    setPlayerTime(initT);
+    if(state.flowTime!=null){ applyHighlightAt(initT); requestAnimationFrame(()=>scrollFlowToActive('auto', true)); }
+    syncFlowBar(initT);
+    return true;
+  }catch(e){
+    if(myPrep===flowPrepGen){ flowLoading=false; syncFlowBar(0); }
+    return false;
+  }
+}
+async function seekFlowTo(t, autoPlay=false){
+  if(state.mode!=='flow') return;
+  if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
+  if(player._scope!=='flow' || !player.src || (state.source!=='video' && player._synthVoice!==state.voice)){
+    const ok=await prepareFlowAudio();
+    if(!ok) return;
+  }
+  const dur=getFlowDuration();
+  const clamped = dur>0 ? Math.max(0, Math.min(dur, t)) : Math.max(0, t);
+  player._atEnd=false;
+  state.flowTime=clamped;
+  clearFlowManualScroll();
+  setPlayerTime(clamped);
+  applyHighlightAt(clamped);
+  scrollFlowToActive(flowSeeking ? 'auto' : 'smooth', true);
+  syncFlowBar(clamped);
+  if(autoPlay && player.paused){
+    player.playbackRate = state.source==='video' ? state.rate : Math.max(0.25, Math.min(4, state.rate/(player._synthRate||1)));
+    player.play().catch(()=>{});
+  }
+}
 async function playFlow(){
+  ++flowPrepGen; flowLoading=false; state.flowTime=null;
   const spans=[...document.querySelectorAll('#sentence .fw')];
-  await speak(flowText,{ onmarks:(marks)=>{ hlSpans=spans;
+  const ok=await speak(flowText,{ flow:true, onmarks:(marks)=>{ hlSpans=spans; hlPrev=-1;
     hlTimes=alignTimes(spans.map(s=>normW(s.textContent)),marks); } });
-  startTick();
+  if(ok){ syncFlowBar(0); startTick(); }
 }
 // 视频连读：放整段原声，按句级时间戳高亮当前句
 function playFlowVideo(){
-  const spans=[...document.querySelectorAll('#sentence .fw')];
+  ++flowPrepGen; flowLoading=false; state.flowTime=null;
   stopHighlight(); player.pause(); speechSynthesis.cancel();
-  player._word=false;
+  bindFlowSpans();
+  pendingSeek=null; player._word=false;
   if(player._kind!=='video'){ player.src=state.audioUrl; player._kind='video'; }
+  player._scope='flow';
   player.playbackRate=state.rate; player._stopAt=null; player._atEnd=false;
-  try{ player.currentTime=state.timing[0].start; }catch(e){}
+  const t0=(state.timing&&state.timing[0]) ? state.timing[0].start : 0;
+  setPlayerTime(t0);
+  syncFlowBar(t0);
   player.play().catch(()=>{});
-  hlSpans=spans; hlTimes=state.timing.map(s=>s.start); startTick();
+  startTick();
 }
-function playFlowAny(){ return state.source==='video' ? playFlowVideo() : playFlow(); }
+function playFlowAny(){
+  loopBlocked=false;
+  clearFlowManualScroll();
+  const box=document.getElementById('sentence');
+  if(box) box.scrollTop=0;
+  if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
+  return state.source==='video' ? playFlowVideo() : playFlow();
+}
 
 function render(){ updateProgress();
-  if(state.mode==='flow'){ renderFlow(); if(state.source!=='video') prefetch(flowText); }
+  if(state.mode==='flow'){ renderFlow(); prepareFlowAudio(); }
   else { renderSentence();
     if(state.source!=='video'){ prefetch(state.sentences[state.idx]); prefetch(state.sentences[state.idx+1]); } }
 }
@@ -811,22 +1108,35 @@ document.addEventListener('keydown',e=>{
 
 // ---- 模式切换 ----
 function setMode(mode){
-  player.pause();
+  if(state.mode==='flow' && player._scope==='flow' && !player.paused && !player.ended) state.flowTime=player.currentTime;
+  ++playGen; ++flowPrepGen; flowLoading=false; flowSeeking=false; flowSeekDirty=false;
+  clearFlowManualScroll();
+  player.pause(); speechSynthesis.cancel();
+  player._stopAt=null; player._scope=null; pendingSeek=null;
+  stopHighlight();
   if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
   const old=state.mode;
   if(old && old!=='flow' && state.idxBy[old]!=null) state.idxBy[old]=state.idx;  // 存旧模式进度
   state.mode=mode;
   if(mode!=='flow') state.idx=state.idxBy[mode]||0;                              // 取新模式自己的进度
   blindChecked=false; loopBlocked=false;
+  const trainerEl=document.getElementById('trainer');
+  trainerEl.classList.toggle('flow-mode', mode==='flow');
+  document.getElementById('sentence').scrollTop=0;
   document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.mode===mode));
+  document.getElementById('flowBar').style.display=mode==='flow'?'flex':'none';
   document.getElementById('blindBox').style.display=mode==='blind'?'block':'none';
   document.getElementById('shadowBox').style.display=mode==='shadow'?'block':'none';
   document.getElementById('navRow').style.display=(mode==='flow'||mode==='blind')?'none':'flex';
+  document.getElementById('footHint').textContent = mode==='flow'
+    ? '点正文任意句子/单词或拖动进度条，即可跳到对应位置播放'
+    : '点句子里任意单词即可发音、看音标';
   ['shadowResult','blindResult'].forEach(id=>document.getElementById(id).innerHTML='');
   document.getElementById('blindInput').value=''; render();
+  if(mode==='flow' && old && old!=='flow') trainerEl.scrollIntoView({behavior:'smooth', block:'start'});
   saveProgress();
 }
-document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>setMode(t.dataset.mode));
+document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{ if(state.mode!==t.dataset.mode) setMode(t.dataset.mode); });
 
 // ---- 导航：切换即自动朗读 ----
 function go(d){ const n=state.sentences.length; state.idx=(state.idx+d+n)%n;
@@ -860,25 +1170,96 @@ document.getElementById('loopBtn').onclick=()=>{
 playBtn.onclick=()=>{
   // 正在放、或正处于循环间隙(等着自动重播) → 一律停下，并取消待执行的循环重播
   if(!player.paused || loopTimer){
+    if(state.mode==='flow' && player._scope==='flow' && !player.paused && !player.ended) state.flowTime=player.currentTime;
     player.pause();
     if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
     return;
   }
-  if(state.mode!=='flow' && player.src && !player.ended && !player._atEnd && player.currentTime>0){ player.play(); return; } // 暂停处续播
-  state.mode==='flow' ? playFlowAny() : playSentence(state.idx);                 // 从头播当前
+  if(state.mode==='flow'){
+    const voiceOk = state.source==='video' || player._synthVoice===state.voice;
+    if(player._scope==='flow' && player.src && !player.ended && !player._atEnd && voiceOk){
+      player.playbackRate = state.source==='video' ? state.rate : Math.max(0.25, Math.min(4, state.rate/(player._synthRate||1)));
+      resumeFlowAutoScroll('smooth');
+      player.play().catch(()=>{});
+      return;
+    }
+    playFlowAny();
+    return;
+  }
+  if(player._scope==='seg' && player.src && !player.ended && !player._atEnd && player.currentTime>0){ player.play().catch(()=>{}); return; } // 暂停处续播
+  playSentence(state.idx);                 // 从头播当前
 };
+// 连读进度条拖动 & 从头播放
+const flowSeekEl=document.getElementById('flowSeek');
+flowSeekEl.addEventListener('pointerdown',()=>{ flowSeeking=true; });
+flowSeekEl.addEventListener('input',()=>{
+  flowSeeking=true; flowSeekDirty=true;
+  const dur=getFlowDuration(), t=dur>0 ? (+flowSeekEl.value/1000)*dur : 0;
+  document.getElementById('flowCur').textContent=fmtClock(t);
+  applyHighlightAt(t);
+});
+function commitFlowSeek(){
+  if(!flowSeekDirty && !flowSeeking) return;
+  const wasDirty=flowSeekDirty;
+  flowSeeking=false; flowSeekDirty=false;
+  if(wasDirty){
+    const dur=getFlowDuration();
+    if(dur>0) seekFlowTo((+flowSeekEl.value/1000)*dur);
+  } else syncFlowBar();
+}
+flowSeekEl.addEventListener('change',commitFlowSeek);
+window.addEventListener('pointerup',()=>{ if(flowSeeking) commitFlowSeek(); });
+window.addEventListener('pointercancel',()=>{ if(flowSeeking) commitFlowSeek(); });
+document.getElementById('flowRestart').onclick=()=>{ state.flowTime=null; playFlowAny(); };
+document.getElementById('flowFollowBtn').onclick=()=>resumeFlowAutoScroll('smooth');
+
+// 连读正文滚动跟随：主动滑鼠标/触控/拖动滚动条/按键滚屏时交由用户控制，停止操作 2.5s 后自动回到播放位置继续跟随
+const sentScrollEl=document.getElementById('sentence');
+sentScrollEl.addEventListener('wheel',()=>enterFlowManualScroll(true),{passive:true});
+sentScrollEl.addEventListener('touchmove',()=>enterFlowManualScroll(true),{passive:true});
+sentScrollEl.addEventListener('pointerdown',e=>{
+  if(state.mode!=='flow') return;
+  const rect=sentScrollEl.getBoundingClientRect();
+  if(e.button===1 || (e.clientX - rect.left) >= sentScrollEl.clientWidth - 4){
+    flowScrollbarActive=true;
+    enterFlowManualScroll(true);
+  }
+});
+sentScrollEl.addEventListener('pointermove',e=>{
+  if(flowScrollbarActive && e.buttons===0) flowScrollbarActive=false;
+});
+sentScrollEl.addEventListener('scroll',()=>{
+  if(state.mode==='flow' && flowScrollbarActive) enterFlowManualScroll(false);
+},{passive:true});
+document.addEventListener('keydown',e=>{
+  if(state.mode!=='flow') return;
+  if(!document.getElementById('trainer').offsetParent) return;
+  const tag=(e.target.tagName||'').toLowerCase();
+  if(tag==='input'||tag==='textarea'||e.target.isContentEditable) return;
+  if(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End'].includes(e.key)) enterFlowManualScroll(true);
+});
+
 // 固定自然嗓音：美音 Ava / 英音 Sonia
 const ACCENT_VOICE={ 'en-US':'en-US-AvaNeural', 'en-GB':'en-GB-SoniaNeural' };
 function syncAccentUI(){ document.querySelectorAll('#accentSeg button').forEach(x=>
   x.classList.toggle('on', x.dataset.accent===state.accent)); }
-document.querySelectorAll('#accentSeg button').forEach(b=>b.onclick=()=>{ state.accent=b.dataset.accent;
-  state.voice=ACCENT_VOICE[state.accent]; syncAccentUI(); });
+document.querySelectorAll('#accentSeg button').forEach(b=>b.onclick=()=>{
+  if(state.accent===b.dataset.accent) return;
+  state.accent=b.dataset.accent;
+  state.voice=ACCENT_VOICE[state.accent]; syncAccentUI();
+  if(state.mode==='flow' && state.source!=='video'){
+    const wasPlaying=!player.paused;
+    player.pause(); state.flowTime=null; player._scope=null;
+    if(wasPlaying) playFlowAny(); else prepareFlowAudio();
+  }
+});
 const rate=document.getElementById('rate');
 // 滑块 0–100，50 居中=1.0x；左半 0.5→1.0，右半 1.0→2.0
 function posToRate(pos){ pos=+pos; return pos<=50 ? 0.5+(pos/50)*0.5 : 1.0+((pos-50)/50)*1.0; }
 rate.oninput=()=>{ state.rate=Math.round(posToRate(rate.value)*10)/10;
   document.getElementById('rateVal').textContent=state.rate.toFixed(1)+'x';
-  if(state.source==='video') player.playbackRate=state.rate; };   // 视频实时变速；TTS 下次合成生效
+  if(state.source==='video') player.playbackRate=state.rate;
+  else if(player._kind==='tts' && !player._word && player._synthRate) player.playbackRate=Math.max(0.25, Math.min(4, state.rate/player._synthRate)); };   // 实时变速；TTS 下次合成直接按新语速生成
 
 // ---- 上传 PDF / Word 提取文字 ----
 const upBtn=document.getElementById('upDoc'), docFile=document.getElementById('docFile');
@@ -903,7 +1284,8 @@ docFile.onchange=async()=>{
 
 // ---- 载入 ----
 function startTrainer(defaultMode){
-  player.pause(); player._kind=null;          // 换内容 → 清掉旧音频归属
+  player.pause(); player._kind=null; player._scope=null; pendingSeek=null;   // 换内容 → 清掉旧音频归属
+  state.flowTime=null;
   if(loopTimer){ clearTimeout(loopTimer); loopTimer=null; }
   state.mode=null;                            // 防止 setMode 把上一段的进度误存
   // 把各模式进度夹到有效范围内
