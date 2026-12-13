@@ -6,6 +6,7 @@
 """
 import base64
 import glob
+import io
 import math
 import os
 import re
@@ -16,6 +17,7 @@ import tempfile
 import uuid
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import edge_tts
 from fastapi import FastAPI, File, Form, UploadFile, Request
@@ -226,6 +228,8 @@ def separate_vocals(audio_path: str) -> str:
 def run_extract(url: str, start: Optional[float], end: Optional[float], vocals: bool = False):
     vid = uuid.uuid4().hex[:10]
     is_bili = "bilibili.com" in url or "b23.tv" in url
+    host = (urlsplit(url).hostname or "").rstrip(".")
+    is_youtube = host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com")
     opts = {
         "format": "bestaudio/best",
         "outtmpl": str(MEDIA / f"{vid}.%(ext)s"),
@@ -244,6 +248,9 @@ def run_extract(url: str, start: Optional[float], end: Optional[float], vocals: 
             "Referer": "https://www.bilibili.com/" if is_bili else url,
         },
     }
+    if is_youtube:
+        # yt-dlp 默认只启用 Deno，同时允许使用本机已有的 Node.js。
+        opts["js_runtimes"] = {"deno": {}, "node": {}}
     # 可选：从浏览器读 cookies（headers 仍被拦时设环境变量 YT_COOKIES_BROWSER=edge/chrome/firefox）
     cb = os.environ.get("YT_COOKIES_BROWSER")
     if cb:
@@ -251,7 +258,11 @@ def run_extract(url: str, start: Optional[float], end: Optional[float], vocals: 
     # cookies.txt（B 站 412 等强反爬时最稳；浏览器加密锁库取不出时用这个）。
     # 零配置：项目根放 cookies.txt / bili_cookies.txt 就自动启用；也可用 YT_COOKIES_FILE 指定别处。
     cf = os.environ.get("YT_COOKIES_FILE")
-    if not cf:
+    youtube_cookies = BASE / ".env" / "www.youtube.com_cookies.txt"
+    if is_youtube and not cf and not cb and youtube_cookies.is_file():
+        # 每次读取独立副本，避免 yt-dlp 回写登录文件。
+        opts["cookiefile"] = io.StringIO(youtube_cookies.read_text(encoding="utf-8-sig"))
+    elif not cf:
         for name in ("cookies.txt", "bili_cookies.txt"):
             cand = BASE / name
             if cand.exists():
@@ -633,9 +644,10 @@ async def api_ipa(word: str = ""):
 async def health():
     return {"ok": True, "azure": bool(AZURE_KEY), "region": AZURE_REGION}
 
-# 首页 + 静态资源（放最后，避免盖住上面的 /api 路由）
+# 仅公开首页和练习媒体，避免把 .env、密钥等项目文件暴露为静态资源。
 @app.get("/")
+@app.get("/index.html", include_in_schema=False)
 async def index():
     return FileResponse(BASE / "index.html")
 
-app.mount("/", StaticFiles(directory=str(BASE)), name="static")
+app.mount("/media", StaticFiles(directory=str(MEDIA)), name="media")
