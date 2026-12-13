@@ -4,7 +4,8 @@ const state = {
   sentences:[], idx:0, idxBy:{blind:0,listen:0,shadow:0},
   accent:'en-US', voice:'en-US-AvaNeural', rate:1.0,
   mode:'blind', source:'text', title:'', histId:null,
-  timing:null, audioUrl:null, loop:false, flowTime:null
+  timing:null, audioUrl:null, clipStart:null, clipEnd:null,
+  loop:false, flowTime:null
 };
 
 let blindChecked = false;   // 当前句盲听是否已比对（Enter：未比对→比对 / 已比对→下一句）
@@ -1178,6 +1179,11 @@ function syncControlsVisibility(){
 function updateTrainerHeader(){
   document.getElementById('srcBadge').textContent = state.source==='video' ? '视频素材' : '文本素材';
   document.getElementById('srcName').textContent = deriveTitle();
+  const rb=document.getElementById('resplitBtn');
+  if(rb){
+    rb.style.display = (state.source==='video' && state.histId!=null) ? 'inline-flex' : 'none';
+    rb.textContent='重新断句'; rb.disabled=false;
+  }
 }
 
 function showHomeView(){
@@ -1209,6 +1215,51 @@ function showTrainerView(){
 }
 
 document.getElementById('backHomeBtn').onclick=()=>showHomeView();
+const resplitBtnEl=document.getElementById('resplitBtn');
+if(resplitBtnEl){
+  resplitBtnEl.onclick=async()=>{
+    if(state.source!=='video' || state.histId==null) return;
+    resplitBtnEl.disabled=true;
+    resplitBtnEl.textContent='重切中…';
+    try{
+      // 先把当前历史确保同步到后端，再触发本地 VTT 重新断句
+      const keepFlowTime = (state.mode==='flow' && player._scope==='flow' && !player.paused && !player.ended)
+        ? getFlowCurrentTime() : state.flowTime;
+      state.flowTime=keepFlowTime;
+      const curEntry=histCache.find(e=>String(e.id)===String(state.histId));
+      if(curEntry){
+        await fetch('/api/history',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({entry:curEntry})}).catch(()=>{});
+      }
+      const res=await fetch('/api/history/'+encodeURIComponent(state.histId)+'/resplit',{method:'POST'});
+      const data=await res.json();
+      if(!res.ok || !data.ok){
+        resplitBtnEl.textContent='不可重切';
+        resplitBtnEl.title=data.message||'重新断句失败';
+        setTimeout(()=>{ if(resplitBtnEl) resplitBtnEl.textContent='重新断句'; }, 2200);
+        return;
+      }
+      const e=data.entry;
+      player.pause(); stopWordAudio();
+      state.sentences=e.sentences; state.timing=e.timing;
+      state.idxBy={...e.idxBy};
+      if(state.mode!=='flow') state.idx=state.idxBy[state.mode]||0;
+      state.flowTime=keepFlowTime;
+      const hi=histCache.findIndex(x=>String(x.id)===String(e.id));
+      if(hi>=0) histCache[hi]=e; else histCache.unshift(e);
+      saveLocalHist(histCache);
+      renderHist();
+      render();
+      resplitBtnEl.textContent=`✓ 已重切 ${e.total} 句`;
+      setTimeout(()=>{ if(resplitBtnEl && state.source==='video') resplitBtnEl.textContent='重新断句'; }, 2400);
+    }catch(err){
+      resplitBtnEl.textContent='重切失败';
+      setTimeout(()=>{ if(resplitBtnEl) resplitBtnEl.textContent='重新断句'; }, 2000);
+    }finally{
+      resplitBtnEl.disabled=false;
+    }
+  };
+}
 document.getElementById('resumeCurBtn').onclick=()=>{
   if(!state.sentences.length) return;
   showTrainerView();
@@ -1427,6 +1478,7 @@ document.getElementById('load').onclick=()=>{
   const text=document.getElementById('input').value.trim();
   if(!text){ document.getElementById('loadInfo').textContent='先放点英文进去～'; return; }
   state.source='text'; state.timing=null; state.audioUrl=null; state.title=''; state.histId=null;
+  state.clipStart=null; state.clipEnd=null;
   state.idxBy={blind:0,listen:0,shadow:0};
   state.sentences=splitSentences(text);
   document.getElementById('loadInfo').textContent=`共 ${state.sentences.length} 句`;
@@ -1461,6 +1513,8 @@ document.getElementById('vload').onclick=async ()=>{
     state.sentences=data.sentences.map(s=>s.text);
     state.timing=data.sentences.map(s=>({start:s.start, end:s.end}));
     state.audioUrl=data.audio_url; state.title=data.title||'';
+    state.clipStart=data.clip_start!=null?data.clip_start:null;
+    state.clipEnd=data.clip_end!=null?data.clip_end:null;
     const tag = data.source==='subtitles' ? '原字幕' : '语音转写';
     let voc=''; if(data.vocals===true) voc=' · 已去背景音'; else if(data.vocals===false) voc=' · 背景音去除失败(用原音)';
     info.textContent=`提取成功 · ${state.sentences.length} 句 · 来源：${tag}${voc}`;
@@ -1510,6 +1564,7 @@ function recordSession(){
   const entry={
     id, title:deriveTitle(), source:state.source, sentences:state.sentences,
     timing:state.timing, audioUrl:state.audioUrl, accent:state.accent,
+    clipStart:state.clipStart, clipEnd:state.clipEnd,
     idxBy:{...state.idxBy}, idx:state.idxBy.blind||0,
     flowTime:state.flowTime, mode:state.mode,
     total:state.sentences.length, updatedAt:Date.now()
@@ -1549,6 +1604,8 @@ function resumeEntry(id){
   state.sentences=e.sentences||[];
   state.timing=e.timing||null;
   state.audioUrl=e.audioUrl||null;
+  state.clipStart=e.clipStart!=null?e.clipStart:null;
+  state.clipEnd=e.clipEnd!=null?e.clipEnd:null;
   state.title=e.title||'';
   state.histId=e.id;
   state.accent=e.accent||'en-US';

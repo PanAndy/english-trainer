@@ -6,6 +6,7 @@
 """
 import base64
 import glob
+import html
 import io
 import json
 import math
@@ -113,63 +114,244 @@ async def api_tts(req: TTSReq):
         "marks": marks,
     }
 
-# ===================== 视频提取 =====================
+# ===================== 视频提取与字幕精准断句 =====================
 def _vtt_to_sec(t: str) -> float:
     t = t.replace(",", ".")
     h, m, s = t.split(":")
     return int(h) * 3600 + int(m) * 60 + float(s)
 
-def parse_vtt(path: str):
-    """解析 VTT 字幕为 [(start, end, text)]，清掉内联标签。
-    YouTube 自动字幕是滚动格式：每个 cue 块里既有重复上一条尾巴的纯文本占位行，
-    也有带内联时间戳(<00:00:..><c>)的真·新内容行。只取带标签的行，避免相邻 cue 叠词重复。"""
-    inline_ts = re.compile(r"<\d+:\d+:\d+[.,]\d+>")
+
+_ZWSP_RE = re.compile(r"[\u200b\u200c\u200d\ufeff]")
+_INLINE_TS_RE = re.compile(r"<(\d+:\d+:\d+[.,]\d+)>")
+_CUE_TS_RE = re.compile(r"(\d+:\d+:\d+[.,]\d+)\s*-->\s*(\d+:\d+:\d+[.,]\d+)")
+_SENT_END_RE = re.compile(r'[.!?]+["\')\]]*$')
+_CLAUSE_END_RE = re.compile(r'[,;:—–-]["\')\]]*$')
+_ABBR_SET = {
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc",
+    "no", "fig", "inc", "ltd", "co", "dept", "approx", "gov", "sen",
+    "rep", "gen", "col", "lt", "sgt", "capt", "rev", "est", "vol",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+}
+
+
+def _clean_caption_text(s: str) -> str:
+    s = html.unescape(s or "")
+    s = _ZWSP_RE.sub("", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _interp_words(text: str, start: float, end: float) -> list:
+    """将一段文本拆成词，并按字符占比在 [start, end] 内线性插值估算每个词的起止时间。"""
+    toks = text.split()
+    if not toks:
+        return []
+    end = max(end, start)
+    if len(toks) == 1:
+        return [(start, end, toks[0])]
+    total_chars = sum(len(t) for t in toks) or len(toks)
+    dur = end - start
+    out = []
+    acc = 0
+    for tok in toks:
+        w_s = start + dur * (acc / total_chars)
+        acc += len(tok)
+        w_e = start + dur * (acc / total_chars)
+        out.append((w_s, w_e, tok))
+    return out
+
+
+def _extract_inline_words(raw_line: str, cue_start: float, cue_end: float) -> list:
+    """从带内联词级时间戳 (<HH:MM:SS.mmm><c>...</c>) 的字幕行提取 [(w_start, w_end, word)]。"""
+    parts = _INLINE_TS_RE.split(raw_line)  # [seg0, ts1, seg1, ts2, seg2, ...]
+    segments = []  # [(seg_start, clean_text, leading_space, trailing_space)]
+    cur_t = cue_start
+    for idx in range(0, len(parts), 2):
+        raw_seg = re.sub(r"<[^>]+>", "", parts[idx])
+        raw_seg = _ZWSP_RE.sub("", html.unescape(raw_seg))
+        clean = re.sub(r"\s+", " ", raw_seg).strip()
+        if clean:
+            lead_sp = bool(raw_seg and raw_seg[0].isspace())
+            trail_sp = bool(raw_seg and raw_seg[-1].isspace())
+            segments.append((cur_t, clean, lead_sp, trail_sp))
+        if idx + 1 < len(parts):
+            cur_t = _vtt_to_sec(parts[idx + 1])
+
+    words = []
+    prev_trail_sp = True
+    for i, (st, clean, lead_sp, trail_sp) in enumerate(segments):
+        ed = segments[i + 1][0] if i + 1 < len(segments) else max(cue_end, st)
+        ed = max(ed, st)
+        seg_words = _interp_words(clean, st, ed)
+        if words and seg_words and not lead_sp and not prev_trail_sp:
+            # 极少数被 <c> 标签从词中间切开的片段，粘回前一个词并延长其结束时间
+            ps, _, pw = words[-1]
+            _, ne, nw = seg_words[0]
+            words[-1] = (ps, max(ne, ps), pw + nw)
+            words.extend(seg_words[1:])
+        else:
+            words.extend(seg_words)
+        prev_trail_sp = trail_sp
+    return words
+
+
+def parse_vtt_words(path: str) -> list:
+    """解析 VTT 字幕为统一词流 [(start, end, word)]：
+    - 含内联词级时间戳（如 YouTube 自动字幕）：直接提取精确词级时间，并修复单字新行滚动叠词。
+    - 普通 VTT（如 B站 CC / 人工字幕 / 其他平台）：按字符比例在 cue [start, end] 内线性插值。"""
     text = Path(path).read_text(encoding="utf-8", errors="ignore")
-    ts = re.compile(r"(\d+:\d+:\d+[.,]\d+)\s*-->\s*(\d+:\d+:\d+[.,]\d+)")
-    cues = []
-    for block in re.split(r"\n\n+", text):
+    words = []
+    prev_lines = []
+    prev_full = ""
+    prev_end = -1.0
+
+    for block in re.split(r"\r?\n\r?\n+", text):
         m = None
-        tagged, plain = [], []   # 带内联时间戳的新内容行 / 纯文本行
+        tagged_raw, plain_clean = [], []
         for ln in block.splitlines():
-            hit = ts.search(ln)
+            hit = _CUE_TS_RE.search(ln)
             if hit:
                 m = hit
             elif ln.strip() and "WEBVTT" not in ln and not ln.strip().isdigit() \
                     and not ln.startswith(("Kind:", "Language:", "NOTE")):
-                has_tag = bool(inline_ts.search(ln))
-                clean = re.sub(r"<[^>]+>", "", ln).strip()
-                if clean:
-                    (tagged if has_tag else plain).append(clean)
-        lines = tagged if tagged else plain   # 自动字幕：块内有带标签行时只保留它，丢掉占位重复行
-        if m and lines:
-            cues.append((_vtt_to_sec(m.group(1)), _vtt_to_sec(m.group(2)), " ".join(lines)))
-    return cues
+                if _INLINE_TS_RE.search(ln):
+                    tagged_raw.append(ln)
+                else:
+                    c = _clean_caption_text(re.sub(r"<[^>]+>", "", ln))
+                    if c:
+                        plain_clean.append(c)
+        if not m:
+            continue
+        cue_s, cue_e = _vtt_to_sec(m.group(1)), _vtt_to_sec(m.group(2))
+        adjacent = (prev_end >= 0) and (cue_s - prev_end <= 0.5)
+
+        if tagged_raw:
+            clean_lines = [_clean_caption_text(re.sub(r"<[^>]+>", "", l)) for l in tagged_raw]
+            clean_lines = [c for c in clean_lines if c]
+            joined = " ".join(clean_lines)
+            if not joined or (adjacent and joined == prev_full):
+                prev_end = max(prev_end, cue_e)
+                continue
+            for raw_l in tagged_raw:
+                words.extend(_extract_inline_words(raw_l, cue_s, cue_e))
+            prev_lines = clean_lines
+            prev_full = joined
+            prev_end = cue_e
+        elif plain_clean:
+            joined = " ".join(plain_clean)
+            if adjacent and joined == prev_full:
+                prev_end = max(prev_end, cue_e)
+                continue
+            # 去掉滚动字幕顶部重复上一条尾行的占位行（解决单字新行如 "coalition." 叠词 bug）
+            if adjacent and prev_lines:
+                while plain_clean and (plain_clean[0] == prev_lines[-1] or plain_clean[0] == prev_full):
+                    plain_clean.pop(0)
+            if not plain_clean:
+                prev_end = max(prev_end, cue_e)
+                continue
+            new_text = " ".join(plain_clean)
+            if adjacent and new_text == prev_full:
+                prev_end = max(prev_end, cue_e)
+                continue
+            words.extend(_interp_words(new_text, cue_s, cue_e))
+            prev_lines = plain_clean
+            prev_full = new_text
+            prev_end = cue_e
+    return words
+
+
+def _is_sentence_end(word: str, next_word: Optional[str]) -> bool:
+    if not _SENT_END_RE.search(word):
+        return False
+    stripped_quotes = re.sub(r'["\')\]]+$', "", word)
+    if stripped_quotes.endswith(("!", "?")):
+        return True
+    if stripped_quotes.endswith("..."):
+        if not next_word:
+            return True
+        return bool(re.match(r'^["\'(\[]?[A-Z0-9]', next_word))
+    # 普通句号：排除常见缩写（Mr./Dr./etc.）、单字母及点分缩写（U.S./a.m.）
+    core = re.sub(r'[."\'()\]]+$', "", word).lstrip('"\'([').lower()
+    if not core:
+        return False
+    if core in _ABBR_SET:
+        return False
+    if re.fullmatch(r"[a-z]", core) or re.fullmatch(r"(?:[a-z]\.)+[a-z]", core):
+        return False
+    return True
+
+
+def words_to_sentences(words: list, offset: float = 0.0, soft_len: int = 180, hard_len: int = 260) -> list:
+    """将词级时间戳流 [(start, end, word)] 按真实英文句界切分成句。
+    - 识别行中句末标点，跳过缩写/点分缩写/小数/URL 中间点。
+    - 对无标点超长段，超 soft_len 时优先在自然停顿 (>=0.45s) 或从句标点处断开，超 hard_len 兜底切分。"""
+    sents = []
+    cur = []
+    cur_len = 0
+    n = len(words)
+
+    for i, item in enumerate(words):
+        w_s, w_e, tok = item[0], item[1], _clean_caption_text(item[2])
+        if not tok:
+            continue
+        cur.append((w_s, w_e, tok))
+        cur_len += len(tok) + (1 if len(cur) > 1 else 0)
+
+        nxt = words[i + 1] if i + 1 < n else None
+        nxt_tok = _clean_caption_text(nxt[2]) if nxt else None
+        gap = (nxt[0] - w_e) if nxt else 0.0
+
+        should_split = _is_sentence_end(tok, nxt_tok)
+        if not should_split and cur_len >= soft_len:
+            if gap >= 0.45 or _CLAUSE_END_RE.search(tok) or cur_len >= hard_len:
+                should_split = True
+
+        if should_split:
+            text = " ".join(w[2] for w in cur).strip()
+            if text:
+                st = round(max(0.0, cur[0][0] - offset), 2)
+                ed = round(max(st, cur[-1][1] - offset), 2)
+                sents.append({"text": text, "start": st, "end": ed})
+            cur = []
+            cur_len = 0
+
+    if cur:
+        text = " ".join(w[2] for w in cur).strip()
+        if text:
+            st = round(max(0.0, cur[0][0] - offset), 2)
+            ed = round(max(st, cur[-1][1] - offset), 2)
+            sents.append({"text": text, "start": st, "end": ed})
+    return sents
+
+
+def _pick_best_vtt(vtts: list) -> Optional[str]:
+    """优先选择英文原字幕（en-orig > en-US/en-GB > en > 其他）。"""
+    if not vtts:
+        return None
+    def _rank(p: str):
+        name = os.path.basename(p).lower()
+        if ".en-orig." in name:
+            return (0, name)
+        if ".en-us." in name or ".en-gb." in name:
+            return (1, name)
+        if ".en." in name:
+            return (2, name)
+        return (3, name)
+    return sorted(vtts, key=_rank)[0]
+
+
+def parse_vtt(path: str):
+    """兼容旧接口：返回词级列表。"""
+    return parse_vtt_words(path)
+
 
 def cues_to_sentences(cues, offset: float = 0.0):
-    """去重 + 按标点合并成句，时间减去 offset（用于时间段裁剪对齐）。"""
-    dedup = []
-    prev = None
+    """兼容旧接口：接受 [(start, end, text)] 统一转词流后精准断句。"""
+    words = []
     for s, e, t in cues:
-        t = t.strip()
-        if not t or t == prev:
-            continue
-        prev = t
-        dedup.append((s, e, t))
-    sents, cur = [], None
-    for s, e, t in dedup:
-        if cur is None:
-            cur = [s, e, t]
-        else:
-            cur[1] = e
-            cur[2] = (cur[2] + " " + t).strip()
-        if re.search(r'[.!?]["\')]?\s*$', cur[2]) or len(cur[2]) > 160:
-            sents.append({"text": cur[2], "start": round(max(0, cur[0] - offset), 2),
-                          "end": round(max(0, cur[1] - offset), 2)})
-            cur = None
-    if cur:
-        sents.append({"text": cur[2], "start": round(max(0, cur[0] - offset), 2),
-                      "end": round(max(0, cur[1] - offset), 2)})
-    return sents
+        clean = _clean_caption_text(t)
+        if clean:
+            words.extend(_interp_words(clean, s, e))
+    return words_to_sentences(words, offset)
 
 # 英文专用模型 base.en 比通用 base 又快又准；要再快设环境变量 WHISPER_MODEL=tiny.en
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base.en")
@@ -183,22 +365,13 @@ def whisper_transcribe(path: str):
     # word_timestamps=True：拿到词级时间戳，再按句末标点重新断句（Whisper 原始段是按音频切的，会跨句）
     segments, _ = _whisper.transcribe(path, language="en", beam_size=1,
                                       condition_on_previous_text=False, word_timestamps=True)
-    sents, words, cur_start, last_end = [], [], None, 0.0
+    word_stream = []
     for seg in segments:
         for w in (seg.words or []):
-            if cur_start is None:
-                cur_start = w.start
-            words.append(w.word)
-            last_end = w.end
-            text = "".join(words).strip()
-            if re.search(r'[.!?]["\')]?$', w.word.strip()) or len(text) > 160:   # 句末标点 或 过长 → 断句
-                if text:
-                    sents.append({"text": text, "start": round(cur_start, 2), "end": round(w.end, 2)})
-                words, cur_start = [], None
-    if words:
-        text = "".join(words).strip()
-        if text:
-            sents.append({"text": text, "start": round(cur_start or 0.0, 2), "end": round(last_end, 2)})
+            tok = _clean_caption_text(w.word)
+            if tok:
+                word_stream.append((float(w.start), float(w.end), tok))
+    sents = words_to_sentences(word_stream, offset=0.0)
     if sents:
         return sents
     # 兜底：万一没拿到词级时间戳，退回按段返回（重跑一次）
@@ -294,11 +467,12 @@ def run_extract(url: str, start: Optional[float], end: Optional[float], vocals: 
 
     sentences, source = [], None
     vtts = glob.glob(str(MEDIA / f"{vid}*.vtt"))
-    if vtts:
-        cues = parse_vtt(sorted(vtts)[0])
-        if start is not None and end is not None:   # 只保留时间窗内的字幕
-            cues = [c for c in cues if c[1] > start and c[0] < end]
-        sentences = cues_to_sentences(cues, offset)
+    best_vtt = _pick_best_vtt(vtts)
+    if best_vtt:
+        vtt_words = parse_vtt_words(best_vtt)
+        if start is not None and end is not None:   # 词级时间窗裁剪，避免带入窗外半句话
+            vtt_words = [w for w in vtt_words if w[1] > start and w[0] < end]
+        sentences = words_to_sentences(vtt_words, offset)
         if sentences:
             source = "subtitles"
     if not sentences and audio_file:                 # 没字幕 → Whisper 转写
@@ -311,6 +485,8 @@ def run_extract(url: str, start: Optional[float], end: Optional[float], vocals: 
         "sentences": sentences,
         "source": source,
         "vocals": vocals_ok,        # True=已去背景音 / False=分离失败回退原音 / None=没要求
+        "clip_start": start if (start is not None and end is not None) else None,
+        "clip_end": end if (start is not None and end is not None) else None,
     }
 
 class ExtractReq(BaseModel):
@@ -786,6 +962,70 @@ async def api_delete_history(entry_id: str):
 
     deleted, entries, removed_files = await run_in_threadpool(_op)
     return {"ok": True, "deleted": deleted, "removed_files": removed_files, "entries": entries}
+
+
+@app.post("/api/history/{entry_id}/resplit")
+async def api_resplit_history(entry_id: str):
+    """用新版 VTT 词级断句引擎重新切分已保存的视频历史（无需重新下载视频）。"""
+    def _op():
+        with _hist_lock:
+            entries = _read_history_unlocked()
+            idx = next((i for i, e in enumerate(entries) if str(e.get("id")) == str(entry_id)), -1)
+            if idx < 0:
+                return 404, {"ok": False, "message": "未找到这条历史记录。"}
+            entry = entries[idx]
+            if entry.get("source") != "video":
+                return 400, {"ok": False, "message": "仅视频素材支持从本地字幕重新断句。"}
+            m = _VID_RE.match((entry.get("audioUrl") or "").strip())
+            if not m:
+                return 400, {"ok": False, "message": "未找到对应的本地音频标识。"}
+            vid = m.group(1)
+            vtts = glob.glob(str(MEDIA / f"{vid}*.vtt"))
+            best_vtt = _pick_best_vtt(vtts)
+            if not best_vtt:
+                return 404, {"ok": False, "message": "本地未找到对应的 .vtt 字幕文件（可能原视频走的是 Whisper 转写）。"}
+
+            vtt_words = parse_vtt_words(best_vtt)
+            if not vtt_words:
+                return 400, {"ok": False, "message": "本地字幕文件为空或无法解析。"}
+
+            clip_start = entry.get("clipStart")
+            clip_end = entry.get("clipEnd")
+            if clip_start is not None and clip_end is not None and clip_end > clip_start:
+                vtt_words = [w for w in vtt_words if w[1] > clip_start and w[0] < clip_end]
+                offset = float(clip_start)
+            else:
+                orig_timing = entry.get("timing") or []
+                orig_max = max((t.get("end") or 0 for t in orig_timing if isinstance(t, dict)), default=0)
+                vtt_max = vtt_words[-1][1]
+                if orig_max > 0 and vtt_max > orig_max + 30:
+                    return 400, {"ok": False, "message": "该历史是局部裁剪片段且未记录裁剪时间窗，请用原视频链接重新提取。"}
+                offset = 0.0
+
+            new_sents = words_to_sentences(vtt_words, offset)
+            if not new_sents:
+                return 400, {"ok": False, "message": "重新断句未产出有效句子。"}
+
+            entry["sentences"] = [s["text"] for s in new_sents]
+            entry["timing"] = [{"start": s["start"], "end": s["end"]} for s in new_sents]
+            entry["total"] = len(new_sents)
+            max_idx = max(0, len(new_sents) - 1)
+            idx_by = entry.get("idxBy") or {}
+            entry["idxBy"] = {
+                "blind": min(idx_by.get("blind", 0) or 0, max_idx),
+                "listen": min(idx_by.get("listen", 0) or 0, max_idx),
+                "shadow": min(idx_by.get("shadow", 0) or 0, max_idx),
+            }
+            entry["idx"] = entry["idxBy"]["blind"]
+            entry["updatedAt"] = int(entry.get("updatedAt") or 0) + 1
+            entries[idx] = entry
+            _write_history_unlocked(entries)
+            return 200, {"ok": True, "entry": entry}
+
+    status, payload = await run_in_threadpool(_op)
+    if status != 200:
+        return JSONResponse(status_code=status, content=payload)
+    return payload
 
 
 @app.get("/media/history.json", include_in_schema=False)
