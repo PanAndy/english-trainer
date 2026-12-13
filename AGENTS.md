@@ -3,8 +3,8 @@
 This file tells an AI coding agent (OpenAI Codex, Claude Code, Cursor, Windsurf, Devin, etc.)
 how to set up and run this project for the user. Follow it top to bottom.
 
-This is a **web app with a local Python backend** (FastAPI + uvicorn). Frontend is a single
-static `index.html` served by the backend. No build step, no database.
+This is a **web app with a local Python backend** (FastAPI + uvicorn). Frontend is static HTML/CSS/JS
+(`index.html` + `static/`) served by the backend. No build step, no database.
 
 ## Goal
 

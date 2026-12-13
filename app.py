@@ -7,6 +7,7 @@
 import base64
 import glob
 import io
+import json
 import math
 import os
 import re
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -31,6 +33,8 @@ from yt_dlp.utils import download_range_func
 BASE = Path(__file__).parent
 MEDIA = BASE / "media"
 MEDIA.mkdir(exist_ok=True)
+STATIC = BASE / "static"
+STATIC.mkdir(exist_ok=True)
 app = FastAPI(title="英语听说训练器")
 
 # 口音 + 性别 → 默认嗓音（用对话级新嗓音，比老的 Aria/Guy 自然很多）
@@ -644,10 +648,156 @@ async def api_ipa(word: str = ""):
 async def health():
     return {"ok": True, "azure": bool(AZURE_KEY), "region": AZURE_REGION}
 
-# 仅公开首页和练习媒体，避免把 .env、密钥等项目文件暴露为静态资源。
+
+# ---------- 练习历史持久化 + 视频孤儿媒体文件清理（零数据库，JSON 落盘）----------
+HISTORY_FILE = MEDIA / "history.json"
+HISTORY_LIMIT = 50
+_hist_lock = threading.Lock()
+_VID_RE = re.compile(r"^/media/([a-f0-9]{8,16})(?:\.vocals)?\.mp3$")
+
+
+def _read_history_unlocked() -> list:
+    if not HISTORY_FILE.is_file():
+        return []
+    try:
+        raw = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            return []
+        entries = [e for e in raw if isinstance(e, dict) and e.get("id") is not None]
+        entries.sort(key=lambda e: e.get("updatedAt") or 0, reverse=True)
+        return entries
+    except Exception:
+        return []
+
+
+def _write_history_unlocked(entries: list) -> list:
+    entries.sort(key=lambda e: e.get("updatedAt") or 0, reverse=True)
+    kept = entries[:HISTORY_LIMIT]
+    dropped = entries[HISTORY_LIMIT:]
+    tmp = tempfile.NamedTemporaryFile("w", dir=str(MEDIA), suffix=".tmp", delete=False, encoding="utf-8")
+    try:
+        json.dump(kept, tmp, ensure_ascii=False)
+        tmp.close()
+        os.replace(tmp.name, HISTORY_FILE)
+    except Exception:
+        tmp.close()
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+        raise
+    for old in dropped:
+        if old.get("source") == "video":
+            _cleanup_orphan_media(old.get("audioUrl"), kept)
+    return kept
+
+
+def _cleanup_orphan_media(audio_url: Optional[str], remaining_entries: list) -> int:
+    """当某条视频历史被删除且无其他历史引用同一 vid 时，清理 media/<vid>* 音频与字幕文件。"""
+    m = _VID_RE.match((audio_url or "").strip())
+    if not m:
+        return 0
+    vid = m.group(1)
+    for e in remaining_entries:
+        em = _VID_RE.match((e.get("audioUrl") or "").strip())
+        if em and em.group(1) == vid:
+            return 0
+    removed = 0
+    media_root = MEDIA.resolve()
+    for p in MEDIA.glob(f"{vid}*"):
+        try:
+            rp = p.resolve()
+            if rp.parent == media_root and rp.is_file() and rp.name != "history.json" \
+                    and rp.suffix.lower() in {".mp3", ".vtt", ".m4a", ".webm", ".opus", ".wav"}:
+                rp.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _valid_entry(e: object) -> bool:
+    return (isinstance(e, dict) and e.get("id") is not None
+            and isinstance(e.get("sentences"), list) and len(e["sentences"]) > 0)
+
+
+@app.get("/api/history")
+async def api_get_history():
+    def _op():
+        with _hist_lock:
+            return _read_history_unlocked()
+    entries = await run_in_threadpool(_op)
+    return {"ok": True, "entries": entries}
+
+
+@app.post("/api/history")
+async def api_save_history(request: Request):
+    """支持单条保存 {"entry": {...}} 或首次迁移批量合并 {"entries": [...]}。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"ok": False, "message": "无效的 JSON"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"ok": False, "message": "请求格式错误"})
+
+    incoming = []
+    if isinstance(body.get("entries"), list):
+        incoming = [e for e in body["entries"] if _valid_entry(e)]
+    elif _valid_entry(body.get("entry")):
+        incoming = [body["entry"]]
+    elif _valid_entry(body):
+        incoming = [body]
+
+    def _op():
+        with _hist_lock:
+            cur = _read_history_unlocked()
+            if not incoming:
+                return cur
+            by_id = {str(e["id"]): e for e in cur}
+            for item in incoming:
+                k = str(item["id"])
+                prev = by_id.get(k)
+                if prev is None or (item.get("updatedAt") or 0) >= (prev.get("updatedAt") or 0):
+                    by_id[k] = item
+            return _write_history_unlocked(list(by_id.values()))
+
+    entries = await run_in_threadpool(_op)
+    return {"ok": True, "entries": entries}
+
+
+@app.delete("/api/history/{entry_id}")
+async def api_delete_history(entry_id: str):
+    def _op():
+        with _hist_lock:
+            cur = _read_history_unlocked()
+            target = None
+            kept = []
+            for e in cur:
+                if str(e.get("id")) == str(entry_id) and target is None:
+                    target = e
+                else:
+                    kept.append(e)
+            removed_files = 0
+            if target is not None:
+                kept = _write_history_unlocked(kept)
+                if target.get("source") == "video":
+                    removed_files = _cleanup_orphan_media(target.get("audioUrl"), kept)
+            return target is not None, kept, removed_files
+
+    deleted, entries, removed_files = await run_in_threadpool(_op)
+    return {"ok": True, "deleted": deleted, "removed_files": removed_files, "entries": entries}
+
+
+@app.get("/media/history.json", include_in_schema=False)
+async def _block_raw_history():
+    return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+
+# 仅公开首页、前端静态目录和练习媒体，避免把 .env、密钥等项目文件暴露为静态资源。
 @app.get("/")
 @app.get("/index.html", include_in_schema=False)
 async def index():
     return FileResponse(BASE / "index.html")
 
+app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 app.mount("/media", StaticFiles(directory=str(MEDIA)), name="media")
