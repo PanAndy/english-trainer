@@ -67,12 +67,13 @@ After the environment runs, prompt the user only if they want these features:
    - If they want it: have them create a free Azure Speech resource — Azure for Students (school
      email, no credit card) → Speech resource, tier **Free F0**, region **Southeast Asia** (East Asia
      is blocked for student subscriptions). They copy KEY 1 from "Keys and Endpoint".
-   - Then YOU write it for them: key on line 1, region on line 2 of `azure_key.txt` at the repo root.
+   - Then YOU write it for them: key on line 1, region on line 2 of `.env/azure_key.txt` (create
+     `.env/` if needed).
      To apply it to an already-running server without restart, POST it:
      `curl -X POST localhost:8000/api/config/azure -H 'Content-Type: application/json' -d '{"key":"<KEY>","region":"southeastasia"}'`
      (otherwise it loads on next start).
    - Confirm: `GET /api/health` returns `"azure":true`. Never print, log, or commit the key;
-     `azure_key.txt` is git-ignored.
+     `.env/` (including `.env/azure_key.txt`) is git-ignored.
 2. **Bilibili videos** — a logged-in `cookies.txt`. **Guide the user through this in the
    conversation, then place the file for them. Only Bilibili needs it — YouTube / X / most sites
    work without any cookie.**

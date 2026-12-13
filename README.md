@@ -91,7 +91,7 @@ This repo ships **no credentials**. Add your own only for the features you want.
 **→ Step-by-step guide with screenshots: [docs/SETUP.md](docs/SETUP.md)** (covers both, in Chinese).
 
 - **Bilibili videos** — B站 returns HTTP 412 for logged-out requests. Install the browser extension "Get cookies.txt LOCALLY", log in to Bilibili, export `cookies.txt`, and drop it in the project root (auto-detected, no restart). Other sites usually need no cookies.
-- **Pronunciation scoring (needed for the shadowing mode)** — create an Azure Speech resource (Free F0, 5 hours/month, no charge). Put the key in `azure_key.txt` (line 1 = key, line 2 = region like `southeastasia`), or set `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION`. Without it, shadowing falls back to browser speech recognition that only checks whether you said the right words (not real pronunciation scoring) — and that fallback relies on Google, so it often won't work in mainland China.
+- **Pronunciation scoring (needed for the shadowing mode)** — create an Azure Speech resource (Free F0, 5 hours/month, no charge). Put the key in `.env/azure_key.txt` (line 1 = key, line 2 = region like `southeastasia`), or set `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION`. Without it, shadowing falls back to browser speech recognition that only checks whether you said the right words (not real pronunciation scoring) — and that fallback relies on Google, so it often won't work in mainland China.
 - **Background-music removal (optional)** — needs torch + Demucs:
   ```bash
   pip install torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu
@@ -167,7 +167,7 @@ python -m uvicorn app:app --port 8000
 **→ 带图详细步骤看这里：[docs/SETUP.md](docs/SETUP.md)**（B站 与 Azure 都有，手把手）。
 
 - **B站视频**：未登录会 412。用浏览器扩展 "Get cookies.txt LOCALLY" 登录 B站、导出 `cookies.txt` 放项目根（自动识别、不用重启）。其他站点一般不用 cookie。
-- **发音评分（跟读模式需要）**：注册 Azure Speech 资源（Free F0，每月 5 小时免费不扣费）。把 key 写进 `azure_key.txt`（第1行 key，第2行区域如 `southeastasia`），或设环境变量 `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION`。不配则只能用浏览器识别做"说没说对词"的文字匹配（非真实发音评分），且该兜底依赖 Google、国内常常用不了。
+- **发音评分（跟读模式需要）**：注册 Azure Speech 资源（Free F0，每月 5 小时免费不扣费）。把 key 写进 `.env/azure_key.txt`（第1行 key，第2行区域如 `southeastasia`），或设环境变量 `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION`。不配则只能用浏览器识别做"说没说对词"的文字匹配（非真实发音评分），且该兜底依赖 Google、国内常常用不了。
 - **去背景音（可选）**：需装 CPU 版 torch + Demucs（见上方英文 install 命令）。
 
 `cookies.txt` / `azure_key.txt` 已被 git 忽略，**切勿提交或外发**，里面是你的登录态/密钥。

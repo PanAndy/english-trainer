@@ -503,23 +503,27 @@ def api_extract(req: ExtractReq):    # 用同步函数，FastAPI 自动丢线程
         return JSONResponse(status_code=400, content={"error": str(ex)})
 
 # ---------- Azure 发音评测 ----------
-AZURE_KEY_FILE = BASE / "azure_key.txt"
+ENV_DIR = BASE / ".env"
+AZURE_KEY_FILE = ENV_DIR / "azure_key.txt"
+_LEGACY_AZURE_KEY_FILE = BASE / "azure_key.txt"
 AZURE_ENV_KEY = os.environ.get("AZURE_SPEECH_KEY")   # 环境变量优先；设了就锁定，面板不覆盖
 AZURE_KEY = AZURE_ENV_KEY
 AZURE_REGION = os.environ.get("AZURE_SPEECH_REGION", "eastasia")
 
 def _load_azure_from_file():
-    """环境变量没设时，从项目根 azure_key.txt 读 key/region 到全局（第1行=key，可选第2行=region）。
-    该文件含密钥，勿外发/提交 git。设置面板保存后会调它即时生效，无需重启。"""
+    """环境变量没设时，优先从 .env/azure_key.txt（兼容旧路径根目录 azure_key.txt）读 key/region 到全局
+    （第1行=key，可选第2行=region）。该文件含密钥，勿外发/提交 git。"""
     global AZURE_KEY, AZURE_REGION
     if AZURE_ENV_KEY:
         return
-    if AZURE_KEY_FILE.exists():
-        lines = [l.strip() for l in AZURE_KEY_FILE.read_text(encoding="utf-8").splitlines() if l.strip()]
-        if lines:
-            AZURE_KEY = lines[0]
-            if len(lines) > 1:
-                AZURE_REGION = lines[1]
+    for cand in (AZURE_KEY_FILE, _LEGACY_AZURE_KEY_FILE):
+        if cand.is_file():
+            lines = [l.strip() for l in cand.read_text(encoding="utf-8").splitlines() if l.strip()]
+            if lines:
+                AZURE_KEY = lines[0]
+                if len(lines) > 1:
+                    AZURE_REGION = lines[1]
+                return
 
 _load_azure_from_file()
 
@@ -629,7 +633,7 @@ async def get_azure_config():
 
 @app.post("/api/config/azure")
 async def set_azure_config(request: Request):
-    """把 key/region 写进 azure_key.txt 并更新全局，立刻生效。环境变量配过的话拒绝覆盖。"""
+    """把 key/region 写进 .env/azure_key.txt 并更新全局，立刻生效。环境变量配过的话拒绝覆盖。"""
     global AZURE_KEY, AZURE_REGION
     if AZURE_ENV_KEY:
         return JSONResponse(status_code=409, content={
@@ -643,9 +647,10 @@ async def set_azure_config(request: Request):
     if not key:
         return JSONResponse(status_code=400, content={"ok": False, "message": "key 不能为空。"})
     try:
+        AZURE_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
         AZURE_KEY_FILE.write_text(key + "\n" + region + "\n", encoding="utf-8")
     except OSError as ex:
-        return JSONResponse(status_code=500, content={"ok": False, "message": "写入 azure_key.txt 失败：" + str(ex)})
+        return JSONResponse(status_code=500, content={"ok": False, "message": "写入 .env/azure_key.txt 失败：" + str(ex)})
     AZURE_KEY = key
     AZURE_REGION = region
     return {"ok": True, "configured": True, "region": region, "key_tail": key[-4:] if len(key) >= 4 else ""}

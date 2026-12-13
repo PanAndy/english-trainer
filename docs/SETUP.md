@@ -64,8 +64,8 @@
    - 复制 **KEY 1**（或 KEY 2，二选一）和 **Location/Region**（如 `southeastasia`）。
 
 4. **填进项目（任选一种）**
-   - **最省事：让你的 AI agent 帮你弄**——把 key 发给它，它会写进项目根的 `azure_key.txt` 并让其生效（agent 可 POST `/api/config/azure` 即时生效、不用重启）。整个过程在你和 AI 的对话里完成，App 里没有设置入口。
-   - 或自己在项目根建 `azure_key.txt`（第1行 key，第2行 region），或设环境变量 `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION`（环境变量优先）。自己改文件后重启一次服务。
+   - **最省事：让你的 AI agent 帮你弄**——把 key 发给它，它会写进 `.env/azure_key.txt` 并让其生效（agent 可 POST `/api/config/azure` 即时生效、不用重启）。整个过程在你和 AI 的对话里完成，App 里没有设置入口。
+   - 或自己建 `.env/azure_key.txt`（第1行 key，第2行 region），或设环境变量 `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION`（环境变量优先）。自己改文件后重启一次服务。
 
 5. **验证**
    - 浏览器访问 `http://localhost:8000/api/health`，返回 `"azure": true` 即配置成功。
@@ -73,7 +73,7 @@
 
 ### 注意
 
-- `azure_key.txt` 是你的密钥，**切勿贴聊天、切勿提交 git**（`.gitignore` 已默认忽略）。一旦泄露，去 Portal 点 **Regenerate Key** 作废重生成。
+- `.env/azure_key.txt` 是你的密钥，**切勿贴聊天、切勿提交 git**（`.gitignore` 已默认忽略 `.env`）。一旦泄露，去 Portal 点 **Regenerate Key** 作废重生成。
 - 额度用完（F0 每月 5 小时）后，跟读框可切到"基础(免费无限)"引擎继续练，下月 1 号额度重置再切回。
 
 ---
@@ -83,7 +83,7 @@
 | 现象 | 可能原因 / 处理 |
 |---|---|
 | B站 一直 412 | cookie 没放对位置 / 过期 / 不是登录态。重新导出覆盖。 |
-| `/api/health` 里 `azure:false` | `azure_key.txt` 没放对、格式不对，或没重启服务。 |
+| `/api/health` 里 `azure:false` | `.env/azure_key.txt` 没放对、格式不对，或没重启服务。 |
 | 建 Azure 资源报 `RequestDisallowedByAzure` | 学生订阅换 `Southeast Asia` 区域。 |
 | 跟读点录音没反应 | 用 `http://localhost:8000` 访问（不要用局域网 IP），否则浏览器不给麦克风权限。 |
 | 视频转写很慢 | 优先选**有字幕**的视频（秒出），或用"只练某一段"只处理你要练的区间。 |
