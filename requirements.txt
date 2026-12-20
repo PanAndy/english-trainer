@@ -9,8 +9,8 @@ python-multipart==0.0.32
 # TTS：自然嗓音 + 词级时间点
 edge-tts==7.2.8
 
-# 视频/音频提取（字幕优先，没字幕走下面的 Whisper）
-yt-dlp==2026.6.9
+# 视频/音频提取。YouTube 需要配套的 JS 组件和 PATH 中的 Node.js 或 Deno。
+yt-dlp[default]==2026.12.6
 
 # 无字幕时本地转写。
 # ⚠ ctranslate2 必须锁 4.4.0：新版在部分 CPU（如 AMD Ryzen 6000 系）上加载模型会直接段错误（exit 139），见 README「兼容性踩坑」

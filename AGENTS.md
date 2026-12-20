@@ -3,8 +3,8 @@
 This file tells an AI coding agent (OpenAI Codex, Claude Code, Cursor, Windsurf, Devin, etc.)
 how to set up and run this project for the user. Follow it top to bottom.
 
-This is a **web app with a local Python backend** (FastAPI + uvicorn). Frontend is a single
-static `index.html` served by the backend. No build step, no database.
+This is a **web app with a local Python backend** (FastAPI + uvicorn). Frontend is static HTML/CSS/JS
+(`index.html` + `static/`) served by the backend. No build step, no database.
 
 ## Goal
 
@@ -67,12 +67,13 @@ After the environment runs, prompt the user only if they want these features:
    - If they want it: have them create a free Azure Speech resource — Azure for Students (school
      email, no credit card) → Speech resource, tier **Free F0**, region **Southeast Asia** (East Asia
      is blocked for student subscriptions). They copy KEY 1 from "Keys and Endpoint".
-   - Then YOU write it for them: key on line 1, region on line 2 of `azure_key.txt` at the repo root.
+   - Then YOU write it for them: key on line 1, region on line 2 of `.env/azure_key.txt` (create
+     `.env/` if needed).
      To apply it to an already-running server without restart, POST it:
      `curl -X POST localhost:8000/api/config/azure -H 'Content-Type: application/json' -d '{"key":"<KEY>","region":"southeastasia"}'`
      (otherwise it loads on next start).
    - Confirm: `GET /api/health` returns `"azure":true`. Never print, log, or commit the key;
-     `azure_key.txt` is git-ignored.
+     `.env/` (including `.env/azure_key.txt`) is git-ignored.
 2. **Bilibili videos** — a logged-in `cookies.txt`. **Guide the user through this in the
    conversation, then place the file for them. Only Bilibili needs it — YouTube / X / most sites
    work without any cookie.**
@@ -85,6 +86,11 @@ After the environment runs, prompt the user only if they want these features:
      fresh on every request — no restart. (Or point elsewhere with `YT_COOKIES_FILE=<path>`.)
    - If a Bilibili extract still 412s, the cookie expired — have them re-export, and you replace it.
    - Never print, log, or commit it (holds their login session); `cookies.txt` is git-ignored.
+3. **AI Coach multimodal pronunciation scoring (shadowing mode, optional)** — OpenAI-compatible
+   audio-capable LLM endpoint in `.env/llm_config.json`.
+   - Format: `{"base_url": "http://127.0.0.1:8080/v1", "api_key": "<YOUR_API_KEY>", "model": "gpt-4o-audio-preview", "timeout": 60}`.
+   - Read fresh on every request (or updated via `POST /api/config/llm`), zero extra pip deps.
+   - Confirm: `GET /api/health` returns `"llm": true`. Never print, log, or commit `.env/llm_config.json`.
 
 Full step-by-step for both is in [docs/SETUP.md](docs/SETUP.md).
 
@@ -100,9 +106,27 @@ Some versions in `requirements.txt` are pinned because newer ones crash on some 
 
 If a pinned version genuinely won't install on the target platform, tell the user before changing it.
 
+## RFC Archiving (Required for Major Features & Bug Fixes)
+
+All major features, refactors, and non-trivial bug fixes MUST be documented and archived as an RFC
+under `docs/rfcs/` and committed alongside the code changes:
+
+- **Naming**: `docs/rfcs/NNNN-<short-kebab-title>.md` (4-digit zero-padded sequential number, e.g.,
+  `0001-ui-navigation-and-modular-refactor.md`, `0002-vtt-word-level-sentence-splitting.md`).
+  Check existing files in `docs/rfcs/` first and increment the highest number by 1.
+- **Required sections**:
+  1. **Metadata**: Status (`已实施` / `提议中`), Date, Scope (affected files/modules).
+  2. **Problem / Motivation**: Root cause or user pain points being addressed.
+  3. **Design & Changes**: Key architecture/interaction decisions, diagrams where helpful, and
+     concrete module/API changes.
+  4. **Impact Analysis**: Backward compatibility, affected modes/platforms, data/migration impact,
+     and performance considerations.
+  5. **Verification**: Automated and manual test coverage & results.
+- Small typos, single-line cosmetic tweaks, or doc-only edits do not require an RFC.
+
 ## Notes for the agent
 
-- Never commit `azure_key.txt`, `cookies.txt`, `*.key`, `.env`, or the `media/` folder — they are
+- Never commit `azure_key.txt`, `llm_config.json`, `cookies.txt`, `*.key`, `.env`, or the `media/` folder — they are
   git-ignored and may contain secrets or large files. A pre-commit hook blocks obvious key leaks.
 - The repo ships no credentials. Do not invent or hardcode any.
 - If running in a sandbox without a browser/microphone, you can still install deps and start the
